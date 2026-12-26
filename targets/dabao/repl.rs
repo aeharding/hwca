@@ -5,16 +5,16 @@
 //! unauthenticated `reset`) exist in the compiled firmware image.
 //!
 //! Properties:
-//! - Fixed static 1024-byte receive line buffer (zero heap allocation during RX/parsing).
+//! - Fixed static 2048-byte receive line buffer (zero heap allocation during RX/parsing).
 //! - Printable ASCII (`0x20..=0x7E`) allowlist only; control/non-ASCII bytes are dropped.
 //! - Overlong lines set an overflow latch and return `ERR LineTooLong` cleanly on EOL.
 //! - Eagerly initializes `DabaoHwca` at boot (`PB1` `PROD_LOCK`, `ticktimer` uptime, RO-TRNG warmup,
 //!   Cold A/B + Hot Ring verification).
 //! - Processes strictly ONE command per main-loop iteration via `has_cmd()`.
 
-/// Maximum wire command length (`hwca-sign` is ~400 bytes; 1024 B leaves generous margin
-/// while preventing unbounded buffering).
-const MAX_LINE_LEN: usize = 1024;
+/// Maximum wire command length (`hwca-tls-sign` with RSA-4096 modulus + multi-SANs is up to
+/// ~1750 bytes; 2048 B leaves generous margin while preventing unbounded buffering).
+const MAX_LINE_LEN: usize = 2048;
 
 pub struct Error {
     pub message: Option<&'static str>,
@@ -79,7 +79,12 @@ impl Repl {
                 if self.len < MAX_LINE_LEN {
                     self.buf[self.len] = c;
                     self.len += 1;
-                    crate::print!("{}", c as char);
+                    // Suppress USB CDC echo for `hwca-init-import` so derived SSH CA scalar
+                    // hex is never transmitted back out over the wire.
+                    let suppress_echo = self.len > 16 && &self.buf[..16] == b"hwca-init-import";
+                    if !suppress_echo {
+                        crate::print!("{}", c as char);
+                    }
                 } else {
                     self.overflow = true;
                 }

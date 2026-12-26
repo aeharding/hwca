@@ -110,15 +110,18 @@ if hits:
     raise SystemExit(f"FAIL: Forbidden debug strings found in baremetal ELF: {hits}")
 
 required = [
-    b"HWCA_VERSION hwca-dabao/0.2.0",
+    b"HWCA_VERSION hwca-dabao/0.3.0",
     b"BOOTWAIT",
+    b"hwca-init-import",
+    b"hwca-set-policy",
     b"hwca-nonce",
     b"hwca-sign",
+    b"hwca-sign-webauthn",
     b"hwca-reset",
 ]
 missing = [s.decode("ascii") for s in required if s not in blob]
 if missing:
-    raise SystemExit(f"FAIL: Expected hwca v0.2.0 markers missing from ELF: {missing}")
+    raise SystemExit(f"FAIL: Expected hwca v0.3.0 markers missing from ELF: {missing}")
 
-print(f"[ELF AUDIT OK] Zero forbidden debug commands; all hwca v0.2.0 markers verified ({len(blob)} B ELF)")
+print(f"[ELF AUDIT OK] Zero forbidden debug commands; all hwca v0.3.0 markers verified ({len(blob)} B ELF)")
 EOF

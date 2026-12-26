@@ -11,7 +11,7 @@ Applies all red-team bare-metal runtime hardening fixes:
      (eliminates interrupt-reentrant heap spinlock deadlocks from USB/UART ISRs).
   5. Enables `IRQARRAY13_IRQ` hardware glitch/ECC sensor handling in `bao1x.rs` + `irq.rs`
      and hardens `handle_panic` to wipe HW crypto MMIO + heap SRAM and trigger hardware reset.
-  6. Fixes USB EP3 OUT `residual` underflow, caps `USB_RX`/`UART_RX` at 2048 B, bounds
+  6. Fixes USB EP3 OUT `residual` underflow, caps `USB_RX`/`UART_RX` at 4096 B, bounds
      `flush_tx` spin wait, and stops draining RX queues once `repl.has_cmd()` is true.
   7. Fixes `libs/bao1x-hal/src/sce/trng.rs` guardband register read (`SFR_BUF` vs `SFR_SR`).
 """
@@ -126,11 +126,18 @@ def main() -> None:
         """                critical_section::with(|cs| {
                     // hwca: capped UART_RX
                     let mut q = UART_RX.borrow(cs).borrow_mut();
-                    if q.len() < 2048 {
+                    if q.len() < 4096 {
                         q.push_back(c);
                     }
                 });""",
     )
+    # Upgrade older 2048 B cap in already-patched xous-core checkouts.
+    main_text = main_rs.read_text(encoding="utf-8")
+    if "// hwca: capped UART_RX" in main_text and "if q.len() < 2048 {" in main_text:
+        main_rs.write_text(
+            main_text.replace("if q.len() < 2048 {", "if q.len() < 4096 {", 1),
+            encoding="utf-8",
+        )
     patch_once(
         main_rs,
         "hwca: 1-cmd-per-iter USB_RX",
@@ -278,7 +285,7 @@ pub fn irq_setup() {""",
             );""",
     )
 
-    # 7. usb/handlers.rs: residual bounds check, 2048 B USB_RX cap, bounded flush_tx spin.
+    # 7. usb/handlers.rs: residual bounds check, 4096 B USB_RX cap, bounded flush_tx spin.
     usb_handlers = bm_dir / "src/platform/bao1x/usb/handlers.rs"
     patch_once(
         usb_handlers,
@@ -309,7 +316,7 @@ pub fn irq_setup() {""",
         critical_section::with(|cs| {
             let mut queue = crate::USB_RX.borrow(cs).borrow_mut();
             for &d in buf {
-                if queue.len() < 2048 {
+                if queue.len() < 4096 {
                     queue.push_back(d);
                 } else {
                     break;
@@ -318,6 +325,12 @@ pub fn irq_setup() {""",
         });
     }""",
     )
+    usb_text = usb_handlers.read_text(encoding="utf-8")
+    if "// hwca: guard residual and cap USB_RX" in usb_text and "if queue.len() < 2048 {" in usb_text:
+        usb_handlers.write_text(
+            usb_text.replace("if queue.len() < 2048 {", "if queue.len() < 4096 {", 1),
+            encoding="utf-8",
+        )
     patch_once(
         usb_handlers,
         "hwca: bounded flush_tx spin",
@@ -333,6 +346,16 @@ pub fn irq_setup() {""",
         }
         core::hint::spin_loop();
     }""",
+    )
+    patch_once(
+        usb_handlers,
+        "hwca: USB CDC short-packet termination",
+        "let to_copy = queue.len().min(CRG_UDC_APP_BUF_LEN);",
+        """// hwca: USB CDC short-packet termination (never end a burst on a 64B/512B MPS multiple)
+        let mut to_copy = queue.len().min(CRG_UDC_APP_BUF_LEN);
+        if to_copy == queue.len() && to_copy >= 64 && (to_copy % 64) == 0 {
+            to_copy -= 1;
+        }""",
     )
 
     # 8. Fix upstream bao1x-hal TRNG guardband register bug (SFR_SR -> SFR_BUF).

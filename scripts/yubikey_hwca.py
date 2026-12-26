@@ -18,18 +18,33 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
+import ipaddress
+import json
 import os
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 CHALLENGE_DOMAIN_V2 = b"hwca-v2:ssh-user:es384"
+
+# NIST P-384 group order n (FIPS 186-5).
+P384_ORDER = int(
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+    "C7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973",
+    16,
+)
+HKDF_SSH_CA_SALT = b"hwca-ssh-ca-hkdf-v1"
+DEFAULT_SSH_CA_HKDF_DOMAIN = b"harding-home-hwca-ssh-user-ca-v1"
 
 # Exact ASN.1 DER SubjectPublicKeyInfo prefix for NIST P-384 (1.2.840.10045.2.1 / 1.3.132.0.34)
 # followed by BIT STRING of length 98 (0x00 unused bits + 97-byte uncompressed 0x04||X||Y point).
@@ -41,6 +56,7 @@ WIRE_PRINCIPAL_MAP = {
     "ssh-dev": "ssh-dev",
     "ssh-home": "ssh-home",
     "ssh-prod": "ssh-prod",
+    "ssh-backup": "ssh-backup",
     "agent-home": "ssh-home",
     "agent-prod": "ssh-prod",
 }
@@ -284,13 +300,96 @@ def write_private_file(path: Path, text: str) -> None:
         os.close(fd)
 
 
+def derive_ssh_ca_scalar_hkdf_sha384(
+    root_key_der: bytes,
+    domain: bytes = DEFAULT_SSH_CA_HKDF_DOMAIN,
+) -> bytes:
+    """Deterministically derive a valid NIST P-384 scalar (48 B) from offline Root CA DER via HKDF-SHA384."""
+    if not root_key_der:
+        raise ValueError("root_key_der must be non-empty")
+    if not domain or len(domain) > 128:
+        raise ValueError("HKDF domain must be 1..=128 bytes")
+    ikm = hashlib.sha384(root_key_der).digest()
+    prk = hmac.new(HKDF_SSH_CA_SALT, ikm, hashlib.sha384).digest()
+    for attempt in range(256):
+        candidate = hmac.new(prk, domain + bytes([attempt, 1]), hashlib.sha384).digest()
+        scalar = int.from_bytes(candidate, "big")
+        if 1 <= scalar < P384_ORDER:
+            return candidate
+    raise RuntimeError("HKDF-SHA384 P-384 scalar derivation exhausted attempts")
+
+
+def extract_root_key_pkcs8_der(root_key_path: Path) -> bytes:
+    """Read an offline Root CA key (prompts via TTY if encrypted) into canonical PKCS#8 DER in RAM."""
+    return subprocess.check_output(
+        ["openssl", "pkey", "-in", str(root_key_path), "-outform", "DER"],
+    )
+
+
+def validate_cidr_or_none(val: str, version: int, name: str) -> str:
+    if val == "none":
+        return "none"
+    net = ipaddress.ip_network(val, strict=True)
+    if net.version != version or net.prefixlen == 0:
+        raise ValueError(f"{name} must be a valid non-zero IPv{version} CIDR (no host bits)")
+    return str(net)
+
+
+def validate_webauthn_origin_or_none(val: str) -> str:
+    if val == "none":
+        return "none"
+    validate_printable_ascii(val, "webauthn-origin", max_len=64)
+    if not val.startswith("https://"):
+        raise ValueError("webauthn-origin must start with https://")
+    host = val[len("https://") :]
+    validate_dns_name(host, "webauthn-origin host", max_len=56)
+    return val
+
+
+def validate_ip_csv_or_none(val: str) -> str:
+    if val in ("", "none", "-"):
+        return "none"
+    parts = val.split(",")
+    if len(parts) > 4:
+        raise ValueError("At most 4 IP SANs are allowed")
+    cleaned = []
+    for p in parts:
+        cleaned.append(str(ipaddress.ip_address(p)))
+    return ",".join(cleaned)
+
+
+def http_json_request(
+    base_url: str,
+    path: str,
+    payload: dict | None = None,
+    ca_cert: str | None = None,
+    timeout: float = 15.0,
+) -> dict:
+    url = base_url.rstrip("/") + path
+    ctx = ssl.create_default_context(cafile=ca_cert) if ca_cert else ssl.create_default_context()
+    data = None
+    headers = {"Accept": "application/json"}
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        method = "POST"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"HTTP {exc.code} from {path}: {body}") from exc
+
+
 def hwca_cmd(
     sock: socket.socket,
     line: str,
     wait_prefix: str | tuple[str, ...] = "",
     max_time: float = 12.0,
 ) -> list[str]:
-    validate_printable_ascii(line, "wire-command", max_len=1020)
+    validate_printable_ascii(line, "wire-command", max_len=2040)
     prefixes = (wait_prefix,) if isinstance(wait_prefix, str) else wait_prefix
     prefixes = tuple(p for p in prefixes if p)
     raw = (line + "\r").encode("ascii")
@@ -348,10 +447,46 @@ def connect(host: str, port: int) -> socket.socket:
     return s
 
 
+def run_fido2_assert_with_fallback(
+    dev: str,
+    rp_id: str,
+    ch_hash: bytes,
+    candidates: list[tuple[int, str]],
+) -> tuple[int, bytes, bytes]:
+    """Run `fido2-assert -G -p -v` across primary/fallback (slot, cred_id_b64) pairs."""
+    last_err: subprocess.CalledProcessError | None = None
+    with tempfile.TemporaryDirectory() as td_s:
+        td = Path(td_s)
+        for idx, (slot, cred_id_b64) in enumerate(candidates):
+            ain, aout = td / f"a{idx}.in", td / f"a{idx}.out"
+            ain.write_text(f"{base64.b64encode(ch_hash).decode()}\n{rp_id}\n{cred_id_b64}\n")
+            res = subprocess.run(
+                ["fido2-assert", "-G", "-p", "-v", "-i", str(ain), "-o", str(aout), dev],
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if res.returncode == 0:
+                alines = aout.read_text().splitlines()
+                ad = unwrap_cbor_bstr(base64.b64decode(alines[2].strip()))
+                sig_rs = der_ecdsa_to_raw_rs(base64.b64decode(alines[3].strip()), 48)
+                return slot, ad, sig_rs
+            if res.stderr:
+                sys.stderr.write(res.stderr)
+            if "FIDO_ERR_NO_CREDENTIALS" in (res.stderr or "") and idx + 1 < len(candidates):
+                continue
+            last_err = subprocess.CalledProcessError(res.returncode, res.args, stderr=res.stderr)
+            break
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No matching FIDO2 credential found")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="hwca Protocol v2 host client")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=4321)
+    ap.add_argument("--host", default="127.0.0.1", help="Direct serial-TCP host (provisioning/bench)")
+    ap.add_argument("--port", type=int, default=4321, help="Direct serial-TCP port")
+    ap.add_argument("--url", help="HTTPS hwca-gateway URL (e.g. https://ca.home.arpa) for info/sign-ssh")
+    ap.add_argument("--ca-cert", help="Custom Root CA PEM path for --url TLS verification")
     ap.add_argument("--device", help="Explicit FIDO2 HID device (e.g. /dev/hidraw3)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -360,12 +495,30 @@ def main() -> None:
     p_init = sub.add_parser("init")
     p_init.add_argument("--rp-id", default="ca.home.arpa")
     p_init.add_argument("--tls-suffix", default=".home.arpa")
-    p_init.add_argument("--tls-cn", default="hwca Intermediate CA")
+    p_init.add_argument("--tls-cn", default="Harding Home HWCA G2")
+
+    p_imp = sub.add_parser(
+        "init-import",
+        help="Blank-only init: deterministically derive SSH User CA from offline Root CA key via HKDF-SHA384",
+    )
+    p_imp.add_argument("--root-key", required=True, help="Offline Root CA key PEM (read in RAM only)")
+    p_imp.add_argument("--domain", default=DEFAULT_SSH_CA_HKDF_DOMAIN.decode("ascii"))
+    p_imp.add_argument("--initial-serial", type=int, default=0)
+    p_imp.add_argument("--rp-id", default="ca.home.arpa")
+    p_imp.add_argument("--tls-suffix", default=".home.arpa")
+    p_imp.add_argument("--tls-cn", default="Harding Home HWCA G2")
+
+    p_pol = sub.add_parser("set-policy", help="Configure pinned IP CIDRs, agent source-address, WebAuthn origin")
+    p_pol.add_argument("--ipv4-cidr", default="none")
+    p_pol.add_argument("--ipv6-cidr", default="none")
+    p_pol.add_argument("--agent-source-cidr", default="none")
+    p_pol.add_argument("--webauthn-origin", default="none")
 
     p_enr = sub.add_parser("enroll-yubikey")
     p_enr.add_argument("slot", type=int)
-    p_enr.add_argument("--rp-id", required=True, help="Pinned RP ID (must match hwca config)")
+    p_enr.add_argument("--rp-id", required=True, help="Pinned RP ID (must match hwca config or WebAuthn host)")
     p_enr.add_argument("--cred-out", required=True, help="Save base64 credential ID here (0600)")
+    p_enr.add_argument("--scope", choices=["ctap2", "webauthn"], default="ctap2")
     p_enr.add_argument("--allow-zero-sign-count", action="store_true")
 
     p_rev = sub.add_parser("revoke-yubikey")
@@ -376,6 +529,8 @@ def main() -> None:
     p_ssh.add_argument("principal", choices=list(WIRE_PRINCIPAL_MAP.keys()))
     p_ssh.add_argument("--rp-id", required=True, help="Locally pinned RP ID (zero-trust relay)")
     p_ssh.add_argument("--cred-id-file", required=True)
+    p_ssh.add_argument("--fallback-slot", type=int, help="Optional backup YubiKey slot to try on NO_CREDENTIALS")
+    p_ssh.add_argument("--fallback-cred-id-file", help="Optional backup YubiKey credential ID file")
     p_ssh.add_argument("--user-pub", required=True, help="Path to user id_ed25519.pub")
     p_ssh.add_argument("--ca-pub", help="Locally pinned OpenSSH CA .pub to verify returned cert")
     p_ssh.add_argument("--ttl", type=int, default=3600)
@@ -388,15 +543,79 @@ def main() -> None:
     p_ski.add_argument("ski", help="40-char hex SHA-1/20-byte SKI or 'none'")
 
     p_leaf = sub.add_parser("tls-leaf")
-    p_leaf.add_argument("san", help="DNS SAN inside pinned TLS suffix")
-    p_leaf.add_argument("--pub-type", choices=["p384", "ed25519"], required=True)
-    p_leaf.add_argument("--pub-hex", required=True, help="194-char P-384 SEC1 hex or 64-char Ed25519 hex")
+    p_leaf.add_argument("san", help="Comma-separated DNS SANs (1..=16) inside pinned TLS suffix")
+    p_leaf.add_argument("--ips", default="none", help="Comma-separated IPv4/IPv6 SANs (0..=4) inside pinned CIDRs")
+    p_leaf.add_argument("--pub-type", choices=["p384", "ed25519", "rsa"], required=True)
+    p_leaf.add_argument(
+        "--pub-hex",
+        required=True,
+        help="194-char P-384 SEC1 hex, 64-char Ed25519 hex, or 512/1024-char RSA modulus hex (e=65537)",
+    )
     p_leaf.add_argument("--ttl", type=int, default=86400)
     p_leaf.add_argument("--out", required=True)
 
     sub.add_parser("reset")
 
     args = ap.parse_args()
+
+    # HTTPS gateway mode (`--url https://ca.home.arpa`) for operational client flows.
+    if args.url:
+        if args.cmd == "info":
+            resp = http_json_request(args.url, "/hwca/info", ca_cert=args.ca_cert)
+            lines = resp.get("lines")
+            if isinstance(lines, list):
+                print("\n".join(str(x) for x in lines))
+            else:
+                print(json.dumps(resp, indent=2))
+            return
+        if args.cmd == "sign-ssh":
+            rp_id = validate_dns_name(args.rp_id, "rp-id", max_len=64)
+            if args.ttl <= 0:
+                sys.exit("--ttl must be positive")
+            cred_id_b64 = Path(args.cred_id_file).read_text().strip()
+            user_pub = parse_openssh_ed25519_pubkey(Path(args.user_pub).read_text())
+            pinned_ca_blob = None
+            if args.ca_pub:
+                ca_type, pinned_ca_blob = parse_openssh_pubkey_blob(Path(args.ca_pub).read_text())
+                if ca_type != "ecdsa-sha2-nistp384":
+                    sys.exit(f"Pinned --ca-pub must be ecdsa-sha2-nistp384, got {ca_type!r}")
+            nresp = http_json_request(args.url, "/hwca/nonce", payload={}, ca_cert=args.ca_cert)
+            nonce_id = int(nresp["nonce_id"])
+            nonce = validate_hex(str(nresp["nonce_hex"]), 32, "nonce")
+
+            now = int(time.time())
+            va, vb = now, now + args.ttl
+            ch_hash = compute_ssh_challenge_hash_v2(rp_id, nonce, user_pub, args.principal, va, vb)
+            dev = pick_fido(args.device)
+            candidates = [(args.slot, cred_id_b64)]
+            if args.fallback_slot is not None and args.fallback_cred_id_file:
+                candidates.append((args.fallback_slot, Path(args.fallback_cred_id_file).read_text().strip()))
+            used_slot, ad, sig_rs = run_fido2_assert_with_fallback(dev, rp_id, ch_hash, candidates)
+            sresp = http_json_request(
+                args.url,
+                "/hwca/sign",
+                payload={
+                    "nonce_id": nonce_id,
+                    "user_pub_hex": user_pub.hex(),
+                    "principal": args.principal,
+                    "valid_after": va,
+                    "valid_before": vb,
+                    "slot": used_slot,
+                    "auth_data_hex": ad.hex(),
+                    "sig_rs_hex": sig_rs.hex(),
+                },
+                ca_cert=args.ca_cert,
+            )
+            cert_openssh = str(sresp["cert"]).strip()
+            verify_returned_ssh_cert(
+                cert_openssh, user_pub, args.principal, va, vb, pinned_ca_blob=pinned_ca_blob
+            )
+            Path(args.out).write_text(cert_openssh + "\n")
+            print(f"Verified and wrote OpenSSH certificate to {args.out}")
+            if shutil.which("ssh-keygen"):
+                print(subprocess.check_output(["ssh-keygen", "-L", "-f", args.out], text=True))
+            return
+        sys.exit(f"Subcommand {args.cmd!r} is provisioning-only and not supported via --url")
 
     with connect(args.host, args.port) as sock:
         if args.cmd == "info":
@@ -420,6 +639,46 @@ def main() -> None:
             )
             print("\n".join(res))
             if not any(ln.startswith("OK INITIALIZED") for ln in res):
+                sys.exit(1)
+
+        elif args.cmd == "init-import":
+            rp_id = validate_dns_name(args.rp_id, "rp-id", max_len=64)
+            tls_suffix = validate_tls_suffix(args.tls_suffix)
+            tls_cn = validate_printable_ascii(args.tls_cn, "tls-cn", max_len=64)
+            if args.initial_serial < 0:
+                sys.exit("--initial-serial must be non-negative")
+            domain_b = validate_printable_ascii(args.domain, "domain", max_len=128).encode("ascii")
+            root_der = extract_root_key_pkcs8_der(Path(args.root_key))
+            ssh_sk = derive_ssh_ca_scalar_hkdf_sha384(root_der, domain=domain_b)
+            del root_der
+            res = hwca_cmd(
+                sock,
+                f"hwca-init-import {ssh_sk.hex()} {args.initial_serial} {rp_id} {tls_suffix} {tls_cn}",
+                wait_prefix="OK INITIALIZED",
+            )
+            del ssh_sk
+            # Never print echoed command line containing ssh_sk!
+            filtered = [ln for ln in res if not ln.startswith("hwca-init-import")]
+            print("\n".join(filtered))
+            if not any(ln.startswith("OK INITIALIZED") for ln in filtered):
+                sys.exit(1)
+
+        elif args.cmd == "set-policy":
+            v4 = validate_cidr_or_none(args.ipv4_cidr, 4, "ipv4-cidr")
+            v6 = validate_cidr_or_none(args.ipv6_cidr, 6, "ipv6-cidr")
+            agent_src = (
+                "none"
+                if args.agent_source_cidr == "none"
+                else str(ipaddress.ip_network(args.agent_source_cidr, strict=True))
+            )
+            origin = validate_webauthn_origin_or_none(args.webauthn_origin)
+            res = hwca_cmd(
+                sock,
+                f"hwca-set-policy {v4} {v6} {agent_src} {origin}",
+                wait_prefix="OK POLICY_UPDATED",
+            )
+            print("\n".join(res))
+            if not any(ln.startswith("OK POLICY_UPDATED") for ln in res):
                 sys.exit(1)
 
         elif args.cmd == "enroll-yubikey":
@@ -452,7 +711,7 @@ def main() -> None:
                 allow_zero = "1" if args.allow_zero_sign_count else "0"
                 res = hwca_cmd(
                     sock,
-                    f"hwca-enroll {args.slot} {yk_pub.hex()} {init_sc} {allow_zero}",
+                    f"hwca-enroll {args.slot} {yk_pub.hex()} {init_sc} {allow_zero} {args.scope}",
                     wait_prefix="OK ENROLLED",
                 )
                 print("\n".join(res))
@@ -496,22 +755,15 @@ def main() -> None:
             ch_hash = compute_ssh_challenge_hash_v2(rp_id, nonce, user_pub, args.principal, va, vb)
 
             dev = pick_fido(args.device)
-            with tempfile.TemporaryDirectory() as td_s:
-                td = Path(td_s)
-                ain, aout = td / "a.in", td / "a.out"
-                ain.write_text(f"{base64.b64encode(ch_hash).decode()}\n{rp_id}\n{cred_id_b64}\n")
-                subprocess.run(
-                    ["fido2-assert", "-G", "-p", "-v", "-i", str(ain), "-o", str(aout), dev],
-                    check=True,
-                )
-                alines = aout.read_text().splitlines()
-                ad = unwrap_cbor_bstr(base64.b64decode(alines[2].strip()))
-                sig_rs = der_ecdsa_to_raw_rs(base64.b64decode(alines[3].strip()), 48)
+            candidates = [(args.slot, cred_id_b64)]
+            if args.fallback_slot is not None and args.fallback_cred_id_file:
+                candidates.append((args.fallback_slot, Path(args.fallback_cred_id_file).read_text().strip()))
+            used_slot, ad, sig_rs = run_fido2_assert_with_fallback(dev, rp_id, ch_hash, candidates)
 
             # Protocol v2 Step 3: submit full request + YubiKey ES384 assertion for on-chip verify.
             sign_cmd = (
                 f"hwca-sign {nonce_id} {user_pub.hex()} {args.principal} "
-                f"{va} {vb} {args.slot} {ad.hex()} {sig_rs.hex()}"
+                f"{va} {vb} {used_slot} {ad.hex()} {sig_rs.hex()}"
             )
             r_sig = hwca_cmd(sock, sign_cmd, wait_prefix="OK CERT_SSH", max_time=15.0)
             cert_line = next((ln for ln in r_sig if ln.startswith("OK CERT_SSH ")), None)
@@ -543,15 +795,24 @@ def main() -> None:
                 sys.exit(1)
 
         elif args.cmd == "tls-leaf":
-            san = validate_dns_name(args.san, "san")
+            dns_list = [validate_dns_name(s, "san") for s in args.san.split(",")]
+            if not (1 <= len(dns_list) <= 16):
+                sys.exit("1..=16 DNS SANs required")
+            ip_csv = validate_ip_csv_or_none(args.ips)
             if args.ttl <= 0:
                 sys.exit("--ttl must be positive")
-            expected_len = 97 if args.pub_type == "p384" else 32
-            pub_bytes = validate_hex(args.pub_hex, expected_len, "pub-hex")
+            if args.pub_type == "p384":
+                pub_bytes = validate_hex(args.pub_hex, 97, "pub-hex")
+            elif args.pub_type == "ed25519":
+                pub_bytes = validate_hex(args.pub_hex, 32, "pub-hex")
+            else:
+                if len(args.pub_hex) not in (512, 1024):
+                    sys.exit("RSA modulus hex must be 512 (2048-bit) or 1024 (4096-bit) chars")
+                pub_bytes = validate_hex(args.pub_hex, len(args.pub_hex) // 2, "pub-hex")
             now = int(time.time())
             res = hwca_cmd(
                 sock,
-                f"hwca-tls-sign {san} {now} {now + args.ttl} {args.pub_type} {pub_bytes.hex()}",
+                f"hwca-tls-sign {','.join(dns_list)} {ip_csv} {now} {now + args.ttl} {args.pub_type} {pub_bytes.hex()}",
                 wait_prefix="OK CERT_TLS",
                 max_time=15.0,
             )

@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-//! Baochip Dabao (`Baochip-1x` RISC-V) hardened target glue for `hwca-core` v0.2.0.
+//! Baochip Dabao (`Baochip-1x` RISC-V) hardened target glue for `hwca-core` v0.3.0.
 //!
 //! Hardware primitives wired to the Kani-verified `#![no_std]` / `#![forbid(unsafe_code)]` core:
 //! - **Crypto:** Delegates directly to `hwca_core::RealCrypto` (pure-Rust P-384 + SHA-384 +
@@ -57,13 +57,15 @@ use hwca_core::storage::{
     SlotBank, StorageBackend, COLD_SLOT_SIZE, HOT_RING_SLOTS, HOT_SLOT_SIZE,
 };
 use hwca_core::wire::{
-    decode_hex_exact, decode_hex_var, encode_hex, parse_u32_dec, parse_u64_dec, parse_usize_dec,
+    decode_hex_exact, decode_hex_var, encode_hex, parse_ipv4, parse_ipv4_cidr, parse_ipv6,
+    parse_ipv6_cidr, parse_u32_dec, parse_u64_dec, parse_usize_dec,
 };
 use hwca_core::x509::LeafPublicKey;
 use hwca_core::{
-    check_tls_leaf_policy, CryptoBackend, HwcaCore, HwcaError, ProdLock, RealCrypto,
-    SshCertRequest, SshPrincipal, DEFAULT_RP_ID, DEFAULT_TLS_ISSUER_CN, DEFAULT_TLS_SUFFIX,
-    P384_PUBKEY_LEN, P384_SECRET_LEN, P384_SIG_LEN,
+    check_tls_leaf_sans_policy, ChallengeMode, CryptoBackend, HwcaCore, HwcaError, IpSan,
+    KeyScope, ProdLock, RealCrypto, SshCertRequest, SshPrincipal, DEFAULT_RP_ID,
+    DEFAULT_TLS_ISSUER_CN, DEFAULT_TLS_SUFFIX, MAX_PINNED_KEYS, MAX_TLS_DNS_SANS, MAX_TLS_IP_SANS,
+    MAX_WEBAUTHN_CLIENT_DATA_LEN, P384_PUBKEY_LEN, P384_SECRET_LEN, P384_SIG_LEN,
 };
 use sha2::Sha384;
 use utralib::{utra, CSR};
@@ -658,7 +660,7 @@ impl DabaoHwca {
                 self.bootwait_enabled = Self::query_bootwait_enabled();
                 let up = self.uptime.uptime_secs();
                 crate::println!(
-                    "HWCA_VERSION hwca-dabao/0.2.0 (kani-verified 18/18, P-384/SHA-384, Protocol-v2, Cold-A/B+Hot-Ring)"
+                    "HWCA_VERSION hwca-dabao/0.3.0 (kani-verified, P-384/SHA-384, Protocol-v2, Multi-SAN/IP-CIDR/RSA-Leaf, WebAuthn-Agent, Cold-A/B+Hot-Ring)"
                 );
                 #[cfg(not(feature = "carrier-v16"))]
                 crate::println!(
@@ -736,8 +738,56 @@ impl DabaoHwca {
                 if let Ok(cn) = core.tls_issuer_cn() {
                     crate::println!("TLS_ISSUER_CN {}", core::str::from_utf8(cn).unwrap_or("?"));
                 }
+                match core.pinned_ipv4_cidr() {
+                    Ok(Some(v4)) => crate::println!(
+                        "PINNED_IPV4_CIDR {}.{}.{}.{}/{}",
+                        v4.network[0],
+                        v4.network[1],
+                        v4.network[2],
+                        v4.network[3],
+                        v4.prefix_len
+                    ),
+                    _ => crate::println!("PINNED_IPV4_CIDR none"),
+                }
+                match core.pinned_ipv6_cidr() {
+                    Ok(Some(v6)) => {
+                        let g = |i: usize| u16::from_be_bytes([v6.network[i * 2], v6.network[i * 2 + 1]]);
+                        crate::println!(
+                            "PINNED_IPV6_CIDR {:04x}:{:04x}:{:04x}:{:04x}:{:04x}:{:04x}:{:04x}:{:04x}/{}",
+                            g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7), v6.prefix_len
+                        );
+                    }
+                    _ => crate::println!("PINNED_IPV6_CIDR none"),
+                }
+                match core.agent_source_cidr() {
+                    Ok(Some(s)) => crate::println!(
+                        "AGENT_SOURCE_CIDR {}",
+                        core::str::from_utf8(s).unwrap_or("?")
+                    ),
+                    _ => crate::println!("AGENT_SOURCE_CIDR none"),
+                }
+                match core.webauthn_origin() {
+                    Ok(Some(o)) => crate::println!(
+                        "WEBAUTHN_ORIGIN {}",
+                        core::str::from_utf8(o).unwrap_or("?")
+                    ),
+                    _ => crate::println!("WEBAUTHN_ORIGIN none"),
+                }
                 crate::println!("SSH_SERIAL {}", st.ssh_cert_serial);
                 crate::println!("TLS_SESSION_SERIAL {}", st.tls_session_serial);
+                if let (Ok(keys), Ok(scs)) = (core.pinned_keys(), core.sign_counts()) {
+                    for i in 0..MAX_PINNED_KEYS {
+                        if keys[i].active {
+                            crate::println!(
+                                "KEY_SLOT {} scope={} sign_count={} allow_zero={}",
+                                i,
+                                keys[i].scope.as_str(),
+                                scs[i],
+                                if keys[i].allow_zero_sign_count { 1 } else { 0 }
+                            );
+                        }
+                    }
+                }
                 crate::println!("PINNED_KEYS {}", st.pinned_key_count);
                 true
             }
@@ -842,6 +892,123 @@ impl DabaoHwca {
                 }
                 true
             }
+            "hwca-init-import" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if argc < 5 {
+                    crate::println!(
+                        "ERR usage: hwca-init-import <ssh_sk_hex_96> <init_serial> <rp_id> <tls_suffix> <tls_issuer_cn...>"
+                    );
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                if lock != ProdLock::Arm {
+                    crate::println!("ERR {:?}", HwcaError::ProdLocked);
+                    return true;
+                }
+                let mut ssh_sk = Zeroizing::new([0u8; P384_SECRET_LEN]);
+                if let Err(e) = decode_hex_exact(args[0].as_bytes(), &mut *ssh_sk) {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+                let init_serial = match parse_u64_dec(args[1].as_bytes()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let rp_id = args[2].as_bytes();
+                let tls_suffix = args[3].as_bytes();
+                let Some(tls_cn_bytes) = Self::tail_after_tokens(line, 5) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                // TLS Intermediate CA key is ALWAYS generated freshly on-chip via RO-TRNG.
+                let Ok(mut tls_sk) = self.trng.gen_p384_scalar() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.init_provision_with_serial(
+                    lock,
+                    &mut ssh_sk,
+                    &mut tls_sk,
+                    init_serial,
+                    rp_id,
+                    tls_suffix,
+                    tls_cn_bytes,
+                ) {
+                    Ok(()) => crate::println!(
+                        "OK INITIALIZED cold_bank=A cold_gen=1 ssh_serial={}",
+                        init_serial
+                    ),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-set-policy" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 4 {
+                    crate::println!(
+                        "ERR usage: hwca-set-policy <ipv4_cidr|none> <ipv6_cidr|none> <agent_src_cidr|none> <webauthn_origin|none>"
+                    );
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                let ipv4 = if args[0] == "none" {
+                    None
+                } else {
+                    match parse_ipv4_cidr(args[0].as_bytes()) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            crate::println!("ERR {:?}", e);
+                            return true;
+                        }
+                    }
+                };
+                let ipv6 = if args[1] == "none" {
+                    None
+                } else {
+                    match parse_ipv6_cidr(args[1].as_bytes()) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            crate::println!("ERR {:?}", e);
+                            return true;
+                        }
+                    }
+                };
+                let agent_src = if args[2] == "none" {
+                    None
+                } else {
+                    Some(args[2].as_bytes())
+                };
+                let origin = if args[3] == "none" {
+                    None
+                } else {
+                    Some(args[3].as_bytes())
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.set_extended_policy(lock, ipv4, ipv6, agent_src, origin) {
+                    Ok(()) => crate::println!(
+                        "OK POLICY_UPDATED cold_gen={}",
+                        core.status().cold_generation
+                    ),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
             "hwca-config" => {
                 if self.storage_corrupt {
                     crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
@@ -913,9 +1080,9 @@ impl DabaoHwca {
                     crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
                     return true;
                 }
-                if too_many || (argc != 3 && argc != 4) {
+                if too_many || !(3..=5).contains(&argc) {
                     crate::println!(
-                        "ERR usage: hwca-enroll <slot> <p384_sec1_hex_194> <init_sign_count> [allow_zero_sc 0|1]"
+                        "ERR usage: hwca-enroll <slot> <p384_sec1_hex_194> <init_sign_count> [allow_zero_sc 0|1] [scope ctap2|webauthn]"
                     );
                     return true;
                 }
@@ -939,7 +1106,7 @@ impl DabaoHwca {
                         return true;
                     }
                 };
-                let allow_zero = if argc == 4 {
+                let allow_zero = if argc >= 4 {
                     match args[3] {
                         "0" => false,
                         "1" => true,
@@ -951,14 +1118,26 @@ impl DabaoHwca {
                 } else {
                     false
                 };
+                let scope = if argc == 5 {
+                    match KeyScope::from_bytes(args[4].as_bytes()) {
+                        Some(s) => s,
+                        None => {
+                            crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                            return true;
+                        }
+                    }
+                } else {
+                    KeyScope::DirectCtap2
+                };
                 let Some(core) = self.core.as_mut() else {
                     crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
                     return true;
                 };
-                match core.enroll_yubikey(lock, slot, pk, sc, allow_zero) {
+                match core.enroll_yubikey_scoped(lock, slot, pk, sc, allow_zero, scope) {
                     Ok(()) => crate::println!(
-                        "OK ENROLLED slot={} init_sign_count={} cold_gen={}",
+                        "OK ENROLLED slot={} scope={} init_sign_count={} cold_gen={}",
                         slot,
+                        scope.as_str(),
                         sc,
                         core.status().cold_generation
                     ),
@@ -1123,6 +1302,115 @@ impl DabaoHwca {
                 }
                 true
             }
+            "hwca-sign-webauthn" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 9 {
+                    crate::println!(
+                        "ERR usage: hwca-sign-webauthn <nonce_id> <user_ed25519_hex_64> <principal> <valid_after> <valid_before> <slot> <auth_data_hex_74> <p384_sig_rs_hex_192> <client_data_json_hex>"
+                    );
+                    return true;
+                }
+                if let Err(msg) = self.check_signing_posture() {
+                    crate::println!("ERR {}", msg);
+                    return true;
+                }
+                let Ok(nonce_id) = parse_u32_dec(args[0].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let mut user_pub = [0u8; 32];
+                if let Err(e) = decode_hex_exact(args[1].as_bytes(), &mut user_pub) {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+                let Some(principal) = SshPrincipal::from_bytes(args[2].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::UnknownPrincipal);
+                    return true;
+                };
+                let Ok(va) = parse_u64_dec(args[3].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(vb) = parse_u64_dec(args[4].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(slot) = parse_usize_dec(args[5].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let mut auth_buf = [0u8; 64];
+                let auth_len = match decode_hex_var(args[6].as_bytes(), &mut auth_buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let mut sig_rs = [0u8; P384_SIG_LEN];
+                if let Err(e) = decode_hex_exact(args[7].as_bytes(), &mut sig_rs) {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+                let mut cdj_buf = [0u8; MAX_WEBAUTHN_CLIENT_DATA_LEN];
+                let cdj_len = match decode_hex_var(args[8].as_bytes(), &mut cdj_buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let Ok(cert_nonce) = self.trng.fill_32() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Ok(hedg_ad) = self.trng.fill_48() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let up = self.uptime.uptime_secs();
+                let req = SshCertRequest {
+                    user_ed25519_pub: user_pub,
+                    principal,
+                    valid_after: va,
+                    valid_before: vb,
+                };
+                let mut cert_buf = [0u8; 1024];
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.verify_and_sign_ssh_ex(
+                    nonce_id,
+                    req,
+                    slot,
+                    ChallengeMode::WebAuthn {
+                        client_data_json: &cdj_buf[..cdj_len],
+                    },
+                    &auth_buf[..auth_len],
+                    &sig_rs,
+                    *cert_nonce,
+                    &hedg_ad,
+                    up,
+                    None,
+                    &mut cert_buf,
+                ) {
+                    Ok((cert_len, serial)) => {
+                        let b64 = general_purpose::STANDARD.encode(&cert_buf[..cert_len]);
+                        crate::println!(
+                            "OK CERT_SSH {} ssh-ed25519-cert-v01@openssh.com {} hwca#{}",
+                            serial,
+                            b64,
+                            serial
+                        );
+                    }
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
             "hwca-tls-csr" => {
                 if self.storage_corrupt {
                     crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
@@ -1160,9 +1448,9 @@ impl DabaoHwca {
                     crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
                     return true;
                 }
-                if too_many || argc != 5 {
+                if too_many || (argc != 5 && argc != 6) {
                     crate::println!(
-                        "ERR usage: hwca-tls-sign <san> <not_before> <not_after> <p384|ed25519> <leaf_pub_hex>"
+                        "ERR usage: hwca-tls-sign <dns_csv> [ip_csv|none] <not_before> <not_after> <p384|ed25519|rsa> <leaf_pub_hex>"
                     );
                     return true;
                 }
@@ -1178,11 +1466,30 @@ impl DabaoHwca {
                     crate::println!("ERR {:?}", HwcaError::RateLimited);
                     return true;
                 }
-                let Ok(nb) = parse_u64_dec(args[1].as_bytes()) else {
+                let (dns_arg, ip_arg, nb_arg, na_arg, alg_arg, pub_arg) = if argc == 5 {
+                    (args[0], "none", args[1], args[2], args[3], args[4])
+                } else {
+                    (args[0], args[1], args[2], args[3], args[4], args[5])
+                };
+                let (dns_sans, dns_n) = match Self::parse_dns_csv(dns_arg) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let (ip_sans, ip_n) = match Self::parse_ip_csv(ip_arg) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let Ok(nb) = parse_u64_dec(nb_arg.as_bytes()) else {
                     crate::println!("ERR {:?}", HwcaError::BadWireCommand);
                     return true;
                 };
-                let Ok(na) = parse_u64_dec(args[2].as_bytes()) else {
+                let Ok(na) = parse_u64_dec(na_arg.as_bytes()) else {
                     crate::println!("ERR {:?}", HwcaError::BadWireCommand);
                     return true;
                 };
@@ -1198,16 +1505,17 @@ impl DabaoHwca {
                     crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
                     return true;
                 };
-                let mut cert_buf = [0u8; 1536];
-                let res = match args[3] {
+                let mut cert_buf = [0u8; 2304];
+                let res = match alg_arg {
                     "p384" => {
                         let mut pk = [0u8; P384_PUBKEY_LEN];
-                        if let Err(e) = decode_hex_exact(args[4].as_bytes(), &mut pk) {
+                        if let Err(e) = decode_hex_exact(pub_arg.as_bytes(), &mut pk) {
                             crate::println!("ERR {:?}", e);
                             return true;
                         }
-                        core.sign_tls_leaf(
-                            args[0].as_bytes(),
+                        core.sign_tls_leaf_multi(
+                            &dns_sans[..dns_n],
+                            &ip_sans[..ip_n],
                             nb,
                             na,
                             LeafPublicKey::P384(&pk),
@@ -1220,15 +1528,42 @@ impl DabaoHwca {
                     }
                     "ed25519" => {
                         let mut pk = [0u8; 32];
-                        if let Err(e) = decode_hex_exact(args[4].as_bytes(), &mut pk) {
+                        if let Err(e) = decode_hex_exact(pub_arg.as_bytes(), &mut pk) {
                             crate::println!("ERR {:?}", e);
                             return true;
                         }
-                        core.sign_tls_leaf(
-                            args[0].as_bytes(),
+                        core.sign_tls_leaf_multi(
+                            &dns_sans[..dns_n],
+                            &ip_sans[..ip_n],
                             nb,
                             na,
                             LeafPublicKey::Ed25519(&pk),
+                            *serial_rand,
+                            &hedg_ad,
+                            None,
+                            up,
+                            &mut cert_buf,
+                        )
+                    }
+                    "rsa" => {
+                        let mut mod_buf = [0u8; 512];
+                        let mod_len = match decode_hex_var(pub_arg.as_bytes(), &mut mod_buf) {
+                            Ok(n) if n == 256 || n == 512 => n,
+                            Ok(_) => {
+                                crate::println!("ERR {:?}", HwcaError::InvalidPublicKey);
+                                return true;
+                            }
+                            Err(e) => {
+                                crate::println!("ERR {:?}", e);
+                                return true;
+                            }
+                        };
+                        core.sign_tls_leaf_multi(
+                            &dns_sans[..dns_n],
+                            &ip_sans[..ip_n],
+                            nb,
+                            na,
+                            LeafPublicKey::RsaE65537(&mod_buf[..mod_len]),
                             *serial_rand,
                             &hedg_ad,
                             None,
@@ -1255,9 +1590,9 @@ impl DabaoHwca {
                     crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
                     return true;
                 }
-                if too_many || argc != 4 {
+                if too_many || (argc != 4 && argc != 5) {
                     crate::println!(
-                        "ERR usage: hwca-tls-check <is_ca 0|1> <san> <not_before> <not_after>"
+                        "ERR usage: hwca-tls-check <is_ca 0|1> <dns_csv> [ip_csv|none] <not_before> <not_after>"
                     );
                     return true;
                 }
@@ -1269,11 +1604,30 @@ impl DabaoHwca {
                         return true;
                     }
                 };
-                let Ok(nb) = parse_u64_dec(args[2].as_bytes()) else {
+                let (dns_arg, ip_arg, nb_arg, na_arg) = if argc == 4 {
+                    (args[1], "none", args[2], args[3])
+                } else {
+                    (args[1], args[2], args[3], args[4])
+                };
+                let (dns_sans, dns_n) = match Self::parse_dns_csv(dns_arg) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let (ip_sans, ip_n) = match Self::parse_ip_csv(ip_arg) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let Ok(nb) = parse_u64_dec(nb_arg.as_bytes()) else {
                     crate::println!("ERR {:?}", HwcaError::BadWireCommand);
                     return true;
                 };
-                let Ok(na) = parse_u64_dec(args[3].as_bytes()) else {
+                let Ok(na) = parse_u64_dec(na_arg.as_bytes()) else {
                     crate::println!("ERR {:?}", HwcaError::BadWireCommand);
                     return true;
                 };
@@ -1285,14 +1639,65 @@ impl DabaoHwca {
                     crate::println!("ERR {:?}", HwcaError::NotInitialized);
                     return true;
                 };
-                match check_tls_leaf_policy(is_ca, args[1].as_bytes(), suffix, nb, na) {
-                    Ok(()) => crate::println!("OK TLS_POLICY_ALLOWED {}", args[1]),
+                let ipv4 = core.pinned_ipv4_cidr().ok().flatten();
+                let ipv6 = core.pinned_ipv6_cidr().ok().flatten();
+                match check_tls_leaf_sans_policy(
+                    is_ca,
+                    &dns_sans[..dns_n],
+                    &ip_sans[..ip_n],
+                    suffix,
+                    ipv4,
+                    ipv6,
+                    nb,
+                    na,
+                ) {
+                    Ok(()) => crate::println!("OK TLS_POLICY_ALLOWED {}", dns_arg),
                     Err(e) => crate::println!("ERR {:?}", e),
                 }
                 true
             }
             _ => false,
         }
+    }
+
+    fn parse_dns_csv(s: &str) -> Result<([&[u8]; MAX_TLS_DNS_SANS], usize), HwcaError> {
+        let mut out: [&[u8]; MAX_TLS_DNS_SANS] = [&[]; MAX_TLS_DNS_SANS];
+        let mut n = 0usize;
+        if s.is_empty() {
+            return Err(HwcaError::TlsInvalidDomain);
+        }
+        for tok in s.split(',') {
+            if tok.is_empty() || n >= MAX_TLS_DNS_SANS {
+                return Err(HwcaError::TlsInvalidDomain);
+            }
+            out[n] = tok.as_bytes();
+            n += 1;
+        }
+        Ok((out, n))
+    }
+
+    fn parse_ip_csv(s: &str) -> Result<([IpSan; MAX_TLS_IP_SANS], usize), HwcaError> {
+        let mut out: [IpSan; MAX_TLS_IP_SANS] = [IpSan::V4([0; 4]); MAX_TLS_IP_SANS];
+        if s.is_empty() || s == "none" || s == "-" {
+            return Ok((out, 0));
+        }
+        let mut n = 0usize;
+        for tok in s.split(',') {
+            if tok.is_empty() || n >= MAX_TLS_IP_SANS {
+                return Err(HwcaError::TlsInvalidIpSan);
+            }
+            let b = tok.as_bytes();
+            let ip = if let Ok(v4) = parse_ipv4(b) {
+                IpSan::V4(v4)
+            } else if let Ok(v6) = parse_ipv6(b) {
+                IpSan::V6(v6)
+            } else {
+                return Err(HwcaError::TlsInvalidIpSan);
+            };
+            out[n] = ip;
+            n += 1;
+        }
+        Ok((out, n))
     }
 
     /// Return the trimmed tail of `line` starting at the `skip`-th whitespace-separated token

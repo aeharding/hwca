@@ -1,9 +1,10 @@
-//! Power-loss-safe split Cold A/B + Hot Circular Ring persistence for `hwca-core`.
+//! Power-loss-safe split Cold A/B + Hot Circular Ring persistence for `hwca-core` v0.3.
 //!
 //! Why Cold + Hot are physically separated (Baochip-1x RRAM endurance ~10,000 cycles/cell):
 //! - **Cold A/B Banks (`COLD_SLOT_SIZE = 1024` bytes × 2):** Written ONLY under physical
-//!   `ProdLock::Arm` (`init`, `config`, `enroll`, `revoke`, `set-ski`, `wipe` — <20 writes over
-//!   device lifetime). Holds immutable CA private keys, policy config, and pinned YubiKey pubkeys.
+//!   `ProdLock::Arm` (`init`, `config`, `set-policy`, `enroll`, `revoke`, `set-ski`, `wipe`).
+//!   Holds immutable CA private keys, policy config (RP ID, TLS suffix, Issuer CN, pinned
+//!   IPv4/IPv6 CIDRs, agent `source-address` CIDR, WebAuthn origin), and pinned YubiKey pubkeys.
 //! - **Hot Counter Ring (`HOT_SLOT_SIZE = 64` bytes × `HOT_RING_SLOTS = 16` = 1024 bytes):**
 //!   Circular wear-leveled ring written on SSH issuance & boot-epoch bump (**~160,000** durable
 //!   writes across 16 slots, zero wear on CA key banks!). Holds strictly monotonic `generation`,
@@ -13,18 +14,22 @@
 
 use crate::{
     ct_eq_bytes, is_valid_config_ascii, is_valid_dns_labels_max, is_valid_tls_suffix,
-    zeroize_bytes, CryptoBackend, HwcaError, PinnedKeySlot, MAX_CONFIG_STR_LEN, MAX_PINNED_KEYS,
-    P384_PUBKEY_LEN, P384_SECRET_LEN,
+    is_valid_webauthn_origin, zeroize_bytes, CryptoBackend, HwcaError, Ipv4Cidr, Ipv6Cidr,
+    KeyScope, PinnedKeySlot, MAX_CONFIG_STR_LEN, MAX_PINNED_KEYS, P384_PUBKEY_LEN, P384_SECRET_LEN,
 };
 use core::fmt;
 
 pub const COLD_SLOT_SIZE: usize = 1024;
 const COLD_PAYLOAD_LEN: usize = 976;
-const COLD_MAGIC: &[u8; 8] = b"HWCAC002";
-const COLD_VERSION: u32 = 2;
+const COLD_MAGIC: &[u8; 8] = b"HWCAC003";
+const COLD_VERSION: u32 = 3;
 const FLAG_INITIALIZED: u32 = 1;
 const FLAG_HAS_TLS_CA_SKI: u32 = 2;
-const COLD_INTEGRITY_DOMAIN: &[u8] = b"hwca-cold-v2";
+const FLAG_HAS_IPV4_CIDR: u32 = 4;
+const FLAG_HAS_IPV6_CIDR: u32 = 8;
+const FLAG_HAS_AGENT_SRC_CIDR: u32 = 16;
+const FLAG_HAS_WEBAUTHN_ORIGIN: u32 = 32;
+const COLD_INTEGRITY_DOMAIN: &[u8] = b"hwca-cold-v3";
 
 pub const HOT_SLOT_SIZE: usize = 64;
 pub const HOT_RING_SLOTS: usize = 16;
@@ -103,6 +108,12 @@ pub struct ColdConfig {
     pub tls_issuer_cn: [u8; MAX_CONFIG_STR_LEN],
     pub tls_issuer_cn_len: u8,
     pub tls_ca_ski: Option<[u8; 20]>,
+    pub pinned_ipv4_cidr: Option<Ipv4Cidr>,
+    pub pinned_ipv6_cidr: Option<Ipv6Cidr>,
+    pub agent_source_cidr: [u8; MAX_CONFIG_STR_LEN],
+    pub agent_source_cidr_len: u8,
+    pub webauthn_origin: [u8; MAX_CONFIG_STR_LEN],
+    pub webauthn_origin_len: u8,
     pub pinned_keys: [PinnedKeySlot; MAX_PINNED_KEYS],
 }
 
@@ -121,6 +132,24 @@ impl ColdConfig {
         let len = (self.tls_issuer_cn_len as usize).min(MAX_CONFIG_STR_LEN);
         &self.tls_issuer_cn[..len]
     }
+
+    pub fn agent_source_cidr_bytes(&self) -> Option<&[u8]> {
+        if self.agent_source_cidr_len == 0 {
+            None
+        } else {
+            let len = (self.agent_source_cidr_len as usize).min(MAX_CONFIG_STR_LEN);
+            Some(&self.agent_source_cidr[..len])
+        }
+    }
+
+    pub fn webauthn_origin_bytes(&self) -> Option<&[u8]> {
+        if self.webauthn_origin_len == 0 {
+            None
+        } else {
+            let len = (self.webauthn_origin_len as usize).min(MAX_CONFIG_STR_LEN);
+            Some(&self.webauthn_origin[..len])
+        }
+    }
 }
 
 /// Hot monotonic counters persisted in the 16-slot wear-leveled circular ring (secret-free!).
@@ -135,9 +164,13 @@ pub struct HotCounters {
 
 impl HotCounters {
     pub const fn initial() -> Self {
+        Self::initial_with_serial(0)
+    }
+
+    pub const fn initial_with_serial(ssh_cert_serial: u64) -> Self {
         Self {
             generation: 1,
-            ssh_cert_serial: 0,
+            ssh_cert_serial,
             sign_counts: [0u32; MAX_PINNED_KEYS],
             boot_epoch: 1,
             time_floor_utc: 0,
@@ -195,6 +228,8 @@ pub fn encode_cold_slot<C: CryptoBackend>(
         || (cfg.tls_suffix_len as usize) > MAX_CONFIG_STR_LEN
         || cfg.tls_issuer_cn_len == 0
         || (cfg.tls_issuer_cn_len as usize) > MAX_CONFIG_STR_LEN
+        || (cfg.agent_source_cidr_len as usize) > MAX_CONFIG_STR_LEN
+        || (cfg.webauthn_origin_len as usize) > MAX_CONFIG_STR_LEN
     {
         return Err(HwcaError::StorageCorrupt);
     }
@@ -203,6 +238,25 @@ pub fn encode_cold_slot<C: CryptoBackend>(
     if cfg.tls_ca_ski.is_some() {
         flags |= FLAG_HAS_TLS_CA_SKI;
     }
+    if let Some(v4) = cfg.pinned_ipv4_cidr {
+        if !v4.is_valid() {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        flags |= FLAG_HAS_IPV4_CIDR;
+    }
+    if let Some(v6) = cfg.pinned_ipv6_cidr {
+        if !v6.is_valid() {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        flags |= FLAG_HAS_IPV6_CIDR;
+    }
+    if cfg.agent_source_cidr_len > 0 {
+        flags |= FLAG_HAS_AGENT_SRC_CIDR;
+    }
+    if cfg.webauthn_origin_len > 0 {
+        flags |= FLAG_HAS_WEBAUTHN_ORIGIN;
+    }
+
     *out = [0u8; COLD_SLOT_SIZE];
     out[0..8].copy_from_slice(COLD_MAGIC);
     out[8..12].copy_from_slice(&COLD_VERSION.to_le_bytes());
@@ -227,13 +281,33 @@ pub fn encode_cold_slot<C: CryptoBackend>(
         let k = &cfg.pinned_keys[i];
         out[base] = u8::from(k.active);
         out[base + 1] = u8::from(k.allow_zero_sign_count);
+        out[base + 2] = k.scope as u8;
         out[base + 3..base + 3 + P384_PUBKEY_LEN].copy_from_slice(&k.pubkey_sec1);
         out[base + 100..base + 104].copy_from_slice(&k.initial_sign_count.to_le_bytes());
         i += 1;
     }
-    // Unconditional constant-time write of SKI slot (0-filled when None).
+    // Unconditional writes for optional policy slots (zero-filled when None).
     let ski_bytes = cfg.tls_ca_ski.unwrap_or([0u8; 20]);
     out[752..772].copy_from_slice(&ski_bytes);
+
+    let (v4_net, v4_plen) = match cfg.pinned_ipv4_cidr {
+        Some(v4) => (v4.network, v4.prefix_len),
+        None => ([0u8; 4], 0),
+    };
+    out[772..776].copy_from_slice(&v4_net);
+    out[776] = v4_plen;
+
+    let (v6_net, v6_plen) = match cfg.pinned_ipv6_cidr {
+        Some(v6) => (v6.network, v6.prefix_len),
+        None => ([0u8; 16], 0),
+    };
+    out[778..794].copy_from_slice(&v6_net);
+    out[794] = v6_plen;
+    out[796..798].copy_from_slice(&(cfg.agent_source_cidr_len as u16).to_le_bytes());
+    out[798..862].copy_from_slice(&cfg.agent_source_cidr);
+
+    out[862..864].copy_from_slice(&(cfg.webauthn_origin_len as u16).to_le_bytes());
+    out[864..928].copy_from_slice(&cfg.webauthn_origin);
 
     let tag = crypto.sha384(&[COLD_INTEGRITY_DOMAIN, &out[..COLD_PAYLOAD_LEN]]);
     out[COLD_PAYLOAD_LEN..COLD_SLOT_SIZE].copy_from_slice(&tag);
@@ -305,9 +379,13 @@ pub fn decode_cold_slot<C: CryptoBackend>(
         let base = 336 + i * 104;
         let active_byte = raw[base];
         let zero_sc_byte = raw[base + 1];
+        let scope_byte = raw[base + 2];
         if active_byte > 1 || zero_sc_byte > 1 {
             return Err(HwcaError::StorageCorrupt);
         }
+        let Some(scope) = KeyScope::from_u8(scope_byte) else {
+            return Err(HwcaError::StorageCorrupt);
+        };
         let active = active_byte == 1;
         let mut pk = [0u8; P384_PUBKEY_LEN];
         pk.copy_from_slice(&raw[base + 3..base + 3 + P384_PUBKEY_LEN]);
@@ -323,6 +401,7 @@ pub fn decode_cold_slot<C: CryptoBackend>(
         pinned_keys[i] = PinnedKeySlot {
             active,
             allow_zero_sign_count: zero_sc_byte == 1,
+            scope,
             pubkey_sec1: pk,
             initial_sign_count,
         };
@@ -335,6 +414,66 @@ pub fn decode_cold_slot<C: CryptoBackend>(
         Some(ski)
     } else {
         None
+    };
+
+    let pinned_ipv4_cidr = if (flags & FLAG_HAS_IPV4_CIDR) != 0 {
+        let c = Ipv4Cidr {
+            network: [raw[772], raw[773], raw[774], raw[775]],
+            prefix_len: raw[776],
+        };
+        if !c.is_valid() {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        Some(c)
+    } else {
+        None
+    };
+
+    let pinned_ipv6_cidr = if (flags & FLAG_HAS_IPV6_CIDR) != 0 {
+        let mut net = [0u8; 16];
+        net.copy_from_slice(&raw[778..794]);
+        let c = Ipv6Cidr {
+            network: net,
+            prefix_len: raw[794],
+        };
+        if !c.is_valid() {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        Some(c)
+    } else {
+        None
+    };
+
+    let mut agent_source_cidr = [0u8; MAX_CONFIG_STR_LEN];
+    let agent_source_cidr_len = if (flags & FLAG_HAS_AGENT_SRC_CIDR) != 0 {
+        let l = u16::from_le_bytes([raw[796], raw[797]]);
+        if l == 0 || (l as usize) > 43 {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        agent_source_cidr.copy_from_slice(&raw[798..862]);
+        // Full CIDR parsing is enforced on write (`set_extended_policy`) and on cert emit
+        // (`encode_ssh_cert_tbs`); decode verifies SHA-384 integrity + printable ASCII bounds.
+        if !is_valid_config_ascii(&agent_source_cidr[..l as usize]) {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        l as u8
+    } else {
+        0
+    };
+
+    let mut webauthn_origin = [0u8; MAX_CONFIG_STR_LEN];
+    let webauthn_origin_len = if (flags & FLAG_HAS_WEBAUTHN_ORIGIN) != 0 {
+        let l = u16::from_le_bytes([raw[862], raw[863]]);
+        if l == 0 || (l as usize) > MAX_CONFIG_STR_LEN {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        webauthn_origin.copy_from_slice(&raw[864..928]);
+        if is_valid_webauthn_origin(&webauthn_origin[..l as usize]).is_none() {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        l as u8
+    } else {
+        0
     };
 
     // Only copy secret scalars AFTER all validation has succeeded!
@@ -360,6 +499,12 @@ pub fn decode_cold_slot<C: CryptoBackend>(
         tls_issuer_cn,
         tls_issuer_cn_len: tls_issuer_cn_len as u8,
         tls_ca_ski,
+        pinned_ipv4_cidr,
+        pinned_ipv6_cidr,
+        agent_source_cidr,
+        agent_source_cidr_len,
+        webauthn_origin,
+        webauthn_origin_len,
         pinned_keys,
     };
     Ok((secrets, cfg))

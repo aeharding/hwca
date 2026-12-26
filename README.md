@@ -13,7 +13,9 @@ Standard HSMs (YubiHSM2, PKCS#11 tokens, TPM 2.0) prevent private-key **extracti
   1. `hwca` mints a raw single-use 256-bit TRNG nonce (`hwca-nonce`, 4-slot ring, 60 s hardware `ticktimer` uptime expiry).
   2. The user's workstation (`yubikey_hwca.py`) **independently computes** `clientDataHash = SHA256("hwca-v2:ssh-user:es384" || SHA256(pinned_rp_id) || nonce || local_ed25519_pub || u16_be(len) || policy_name || valid_after_be || valid_before_be)` and signs it on a physical YubiKey (`UP=1`, `UV=1`, strict 37-byte CTAP2 `authenticatorData`, `AT=0`, `BS=0`, `ED=0`).
   3. `hwca` recomputes the exact same hash on-chip, verifies `ES384` against a pinned YubiKey public key, enforces strictly monotonic `signCount` + `SshPrincipal` TTL/extension rules (including distinct `agent-home`/`agent-prod` zero-extension classes), commits the updated counter to the hot ring **before** signing, and emits the P-384 OpenSSH cert. A rooted host router acting as transport relay **cannot** swap the user key, principal, or TTL!
-- **Structural non-bypassable X.509 v3 TLS leaf policy:** Automated TLS leaf renewals hard-code critical `BasicConstraints: CA:FALSE`, reject wildcards, R-LDH/Punycode (`--`), all-numeric TLDs, and domains outside the pinned suffix, emit RFC 5280 Appendix A.1 compliant empty `Subject {}` + critical `SAN` when `SAN > 64` bytes, enforce `TTL <= 14d` and rate limiting (`>= 10 s` + cold-boot cooldown), and generate globally unique 128-bit serials (`boot_epoch || session_seq || trng_rand`) with **zero per-cert RRAM wear**.
+- **Structural non-bypassable X.509 v3 TLS leaf policy:** Automated TLS leaf renewals hard-code critical `BasicConstraints: CA:FALSE`, support `1..=16` explicit ASCII DNS SANs inside the pinned suffix (zero wildcards, zero R-LDH/Punycode `--`, zero all-numeric TLDs) plus `0..=4` IPv4/IPv6 SANs strictly inside pinned CIDRs (fail-closed if unpinned), validate P-384, Ed25519, and leaf-only RSA-2048/4096 (`e=65537`) SPKIs (CA signing stays 100% P-384/SHA-384), emit RFC 5280 Appendix A.1 compliant empty `Subject {}` + critical `SAN` when `SAN > 64` bytes, enforce `TTL <= 14d` and rate limiting (`>= 10 s` + cold-boot cooldown), and generate globally unique 128-bit serials (`boot_epoch || session_seq || trng_rand`) with **zero per-cert RRAM wear**.
+- **WebAuthn `ES384` Agent JIT + `source-address` pinning:** Scoped `webauthn` YubiKey slots verify strict WebAuthn `clientDataJSON` (`type`, `challenge`, pinned `origin`, `crossOrigin:false`) on-chip, restricted strictly to `agent-home`/`agent-prod` (`<= 15m`, zero SSH extensions, optional pinned `source-address` critical option). Human certs (`ssh-dev`/`ssh-home`/`ssh-prod`) emit strictly `permit-pty` only (zero forwarding, zero `permit-user-rc`).
+- **Zero-export deterministic SSH User CA recovery:** `hwca-init-import` (blank-only + `PROD_LOCK` armed, USB echo suppressed) loads an offline HKDF-SHA384-derived SSH User CA scalar onto a fresh/replacement board with an explicit starting serial while keeping the TLS Intermediate CA strictly non-exportable and generated fresh on-chip via RO-TRNG. Zero key-export command exists in firmware.
 - **Physical `PROD_LOCK` GPIO gate:** Initialization, policy updates, SKI pinning, YubiKey enrollment/revocation, TLS CSR export, factory wipe, and software reset (`hwca-reset`) are mathematically impossible unless the physical `PB1` hardware switch/jumper is armed (zero software arming path).
 - **Power-loss-safe Split Cold A/B + 16-Slot Hot Ring RRAM persistence:**
   - Cold Bank A (`0x603B_E000`) & Bank B (`0x603B_F000`), 1024 B each with SHA-384 integrity MAC — written **only** under `PROD_LOCK` arming (zero daily wear on CA private keys).
@@ -33,10 +35,10 @@ Standard HSMs (YubiHSM2, PKCS#11 tokens, TPM 2.0) prevent private-key **extracti
 
 | Path | Description |
 | :--- | :--- |
-| `crates/hwca-core/` | Hardware-agnostic `#![no_std]` / `#![forbid(unsafe_code)]` CA engine, split Cold A/B + Hot Ring storage, OpenSSH cert encoder, DER X.509 v3 leaf & PKCS#10 CSR encoder, and **18 AWS Kani proofs** |
+| `crates/hwca-core/` | Hardware-agnostic `#![no_std]` / `#![forbid(unsafe_code)]` CA engine, split Cold A/B + Hot Ring storage, OpenSSH cert encoder, DER X.509 v3 leaf & PKCS#10 CSR encoder, and **26 AWS Kani proofs** |
 | `targets/dabao/` | Hardened Baochip Dabao (`Baochip-1x`) firmware glue (`hsm.rs`), stripped `hwca-*`-only REPL (`repl.rs`), idempotent `xous-core` hardening overlay (`patch_xous_baremetal.py`), and UF2 builder + ELF audit (`build-dabao.sh`) |
 | `scripts/flash_uf2.py` | Pre-flight-validated synchronous ACK-checked UF2 serial flasher over `boot1` |
-| `scripts/yubikey_hwca.py` | Protocol v2 zero-trust host CLI (`info`, `init`, `enroll-yubikey`, `revoke-yubikey`, `sign-ssh`, `tls-csr`, `set-ski`, `tls-leaf`, `reset`) |
+| `scripts/yubikey_hwca.py` | Protocol v2 zero-trust host CLI (`info`, `init`, `init-import`, `set-policy`, `enroll-yubikey`, `revoke-yubikey`, `sign-ssh`, `tls-csr`, `set-ski`, `tls-leaf`, `reset`; supports `--url` HTTPS gateway & fallback YubiKey slot) |
 | `scripts/test_scripts.py` | Unit tests verifying Protocol v2 hash vector parity, OpenSSH/DER/SPKI parsers, and UF2 pre-flight checks |
 
 ## Quick Verification (Host)
@@ -52,7 +54,7 @@ cargo check --locked -p hwca-core --target riscv32imac-unknown-none-elf
 # 3. Host script unit tests
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
-# 4. Formal verification (all 18 AWS Kani bounded model-checking proofs)
+# 4. Formal verification (all 26 AWS Kani bounded model-checking proofs)
 cargo kani -p hwca-core --no-default-features -j --output-format terse
 ```
 

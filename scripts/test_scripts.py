@@ -90,6 +90,44 @@ class TestYubikeyHwca(unittest.TestCase):
             yubikey_hwca.validate_tls_suffix(".1234")
         self.assertEqual(yubikey_hwca.validate_tls_suffix(".home.arpa"), ".home.arpa")
 
+    def test_hkdf_sha384_ssh_ca_derivation_and_v03_validators(self) -> None:
+        sk1 = yubikey_hwca.derive_ssh_ca_scalar_hkdf_sha384(b"mock-root-key-der-bytes")
+        sk2 = yubikey_hwca.derive_ssh_ca_scalar_hkdf_sha384(b"mock-root-key-der-bytes")
+        sk_diff = yubikey_hwca.derive_ssh_ca_scalar_hkdf_sha384(b"other-root-key-der-bytes")
+        self.assertEqual(len(sk1), 48)
+        self.assertEqual(sk1, sk2)
+        self.assertNotEqual(sk1, sk_diff)
+        self.assertTrue(1 <= int.from_bytes(sk1, "big") < yubikey_hwca.P384_ORDER)
+
+        self.assertEqual(
+            yubikey_hwca.validate_cidr_or_none("10.94.0.0/16", 4, "v4"),
+            "10.94.0.0/16",
+        )
+        self.assertEqual(
+            yubikey_hwca.validate_cidr_or_none("fd35:f965::/32", 6, "v6"),
+            "fd35:f965::/32",
+        )
+        with self.assertRaises(ValueError):
+            yubikey_hwca.validate_cidr_or_none("10.94.0.1/16", 4, "v4")
+        with self.assertRaises(ValueError):
+            yubikey_hwca.validate_cidr_or_none("0.0.0.0/0", 4, "v4")
+
+        self.assertEqual(
+            yubikey_hwca.validate_webauthn_origin_or_none("https://jump.home.arpa"),
+            "https://jump.home.arpa",
+        )
+        with self.assertRaises(ValueError):
+            yubikey_hwca.validate_webauthn_origin_or_none("http://jump.home.arpa")
+        with self.assertRaises(ValueError):
+            yubikey_hwca.validate_webauthn_origin_or_none("https://jump.home.arpa/path")
+
+        self.assertEqual(
+            yubikey_hwca.validate_ip_csv_or_none("10.94.10.1,fd35:f965::1"),
+            "10.94.10.1,fd35:f965::1",
+        )
+        with self.assertRaises(ValueError):
+            yubikey_hwca.validate_ip_csv_or_none("10.94.1.1,10.94.1.2,10.94.1.3,10.94.1.4,10.94.1.5")
+
 
 class TestFlashUf2(unittest.TestCase):
     def test_uf2_preflight_accepts_valid_image(self) -> None:

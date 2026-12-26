@@ -1,7 +1,7 @@
 //! `#![no_std]` OpenSSH `ssh-ed25519-cert-v01@openssh.com` certificate encoder
 //! signed by an ECDSA P-384 (`ecdsa-sha2-nistp384`) CA key (PROTOCOL.certkeys).
 
-use crate::{HwcaError, SshPrincipal, P384_PUBKEY_LEN, P384_SIG_LEN};
+use crate::{is_valid_agent_source_cidr, HwcaError, SshPrincipal, P384_PUBKEY_LEN, P384_SIG_LEN};
 
 const SSH_CERT_TYPE_USER: u32 = 1;
 const CERT_TYPE_STR: &[u8] = b"ssh-ed25519-cert-v01@openssh.com";
@@ -118,7 +118,8 @@ fn format_key_id(serial: u64, out: &mut [u8; 32]) -> usize {
 
 /// Encode the signed portion (TBS) of an `ssh-ed25519-cert-v01@openssh.com` user certificate.
 ///
-/// Enforces validity bounds and TTL ceiling directly inside the encoder as defense-in-depth.
+/// Enforces validity bounds, TTL ceiling, agent zero-extension rule, and optional pinned
+/// `source-address` critical option for `AgentHome`/`AgentProd` directly inside the encoder.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_ssh_cert_tbs(
     cert_nonce: &[u8; 32],
@@ -128,6 +129,7 @@ pub fn encode_ssh_cert_tbs(
     valid_after: u64,
     valid_before: u64,
     ca_pub_sec1: &[u8; P384_PUBKEY_LEN],
+    agent_source_cidr: Option<&[u8]>,
     out: &mut [u8],
 ) -> Result<usize, HwcaError> {
     if ca_pub_sec1[0] != 0x04 {
@@ -139,6 +141,15 @@ pub fn encode_ssh_cert_tbs(
     }
     if (valid_before - valid_after) > principal.max_ttl_secs() {
         return Err(HwcaError::TtlExceedsPolicy);
+    }
+
+    let is_agent = matches!(principal, SshPrincipal::AgentHome | SshPrincipal::AgentProd);
+    if is_agent {
+        if let Some(cidr) = agent_source_cidr {
+            if !is_valid_agent_source_cidr(cidr) {
+                return Err(HwcaError::InvalidConfig);
+            }
+        }
     }
 
     let mut w = Writer::new(out);
@@ -163,17 +174,35 @@ pub fn encode_ssh_cert_tbs(
     w.write_u64(valid_after)?;
     w.write_u64(valid_before)?;
 
-    // critical_options: empty
-    w.write_string(&[])?;
+    // critical_options (PROTOCOL.certkeys):
+    // When pinned for agent principals, emit `source-address` whose value is an inner SSH string.
+    if is_agent {
+        if let Some(cidr) = agent_source_cidr {
+            let mut val_buf = [0u8; 72];
+            let mut vw = Writer::new(&mut val_buf);
+            vw.write_string(cidr)?;
+            let vlen = vw.len();
+
+            let mut crit_buf = [0u8; 112];
+            let mut cw = Writer::new(&mut crit_buf);
+            cw.write_string(b"source-address")?;
+            cw.write_string(&val_buf[..vlen])?;
+            let clen = cw.len();
+            w.write_string(&crit_buf[..clen])?;
+        } else {
+            w.write_string(&[])?;
+        }
+    } else {
+        w.write_string(&[])?;
+    }
 
     // extensions (sorted lexicographically per PROTOCOL.certkeys):
-    // Agent principals strictly receive ZERO extensions (no permit-pty, no permit-user-rc).
-    let mut ext_buf = [0u8; 96];
+    // Human principals receive strictly `permit-pty` only (zero forwarding, zero user-rc).
+    // Agent principals strictly receive ZERO extensions.
+    let mut ext_buf = [0u8; 64];
     let mut ew = Writer::new(&mut ext_buf);
-    if !matches!(principal, SshPrincipal::AgentHome | SshPrincipal::AgentProd) {
+    if !is_agent {
         ew.write_string(b"permit-pty")?;
-        ew.write_string(&[])?;
-        ew.write_string(b"permit-user-rc")?;
         ew.write_string(&[])?;
     }
     let elen = ew.len();

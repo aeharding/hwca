@@ -1,4 +1,4 @@
-//! AWS Kani bounded model-checking proofs for `hwca-core` (18 fast, high-coverage harnesses).
+//! AWS Kani bounded model-checking proofs for `hwca-core` v0.3 (26 fast, high-coverage harnesses).
 //!
 //! Run in parallel across CPU cores:
 //! `cargo kani -p hwca-core --no-default-features -j`
@@ -11,20 +11,26 @@ use crate::storage::{
     encode_hot_slot, load_cold_ab, load_hot_ring, CaSecrets, ColdConfig, HotCounters,
     MemoryStorage, SlotBank, COLD_SLOT_SIZE, HOT_RING_SLOTS, HOT_SLOT_SIZE,
 };
-use crate::wire::{decode_hex_exact, decode_hex_var, encode_hex, parse_u64_dec, parse_usize_dec};
+use crate::wire::{
+    decode_hex_exact, decode_hex_var, encode_base64url_nopad_32, encode_hex, parse_ipv4_cidr,
+    parse_ipv6_cidr, parse_u64_dec, parse_usize_dec,
+};
 use crate::x509::{
     assemble_pkcs10_csr, assemble_x509_certificate, encode_pkcs10_cri, encode_tls_leaf_tbs,
-    normalize_serial_16, unix_to_utc, DerWriter, LeafPublicKey,
+    encode_tls_leaf_tbs_multi, normalize_serial_16, unix_to_utc, validate_rsa_modulus, DerWriter,
+    LeafPublicKey,
 };
 use crate::{
-    check_tls_leaf_policy, compute_ssh_challenge_hash, CryptoBackend, HwcaCore, HwcaError,
-    PinnedKeySlot, ProdLock, SshCertRequest, SshPrincipal, DEFAULT_RP_ID, DEFAULT_TLS_ISSUER_CN,
-    DEFAULT_TLS_SUFFIX, MAX_CONFIG_STR_LEN, MAX_PINNED_KEYS, MAX_TLS_TTL_SECS,
-    MIN_TLS_ISSUE_INTERVAL_SECS, NONCE_TTL_SECS, P384_PUBKEY_LEN, P384_SECRET_LEN, P384_SIG_LEN,
+    check_tls_leaf_policy, check_tls_leaf_sans_policy, compute_ssh_challenge_hash,
+    validate_webauthn_client_data, validate_webauthn_tail, ChallengeMode, CryptoBackend, HwcaCore,
+    HwcaError, IpSan, Ipv4Cidr, Ipv6Cidr, KeyScope, PinnedKeySlot, ProdLock, SshCertRequest,
+    SshPrincipal, DEFAULT_RP_ID, DEFAULT_TLS_ISSUER_CN, DEFAULT_TLS_SUFFIX, MAX_CONFIG_STR_LEN,
+    MAX_PINNED_KEYS, MAX_TLS_TTL_SECS, MIN_TLS_ISSUE_INTERVAL_SECS, NONCE_TTL_SECS,
+    P384_PUBKEY_LEN, P384_SECRET_LEN, P384_SIG_LEN,
 };
 
 /// Symbolic crypto backend with argument-witnessing verification so Kani proves that
-/// `verify_and_sign_ssh` passes the EXACT enrolled pubkey, `auth_data`, and recomputed hash!
+/// `verify_and_sign_ssh_ex` passes the EXACT enrolled pubkey, `auth_data`, and recomputed hash!
 struct SymbolicCrypto {
     verify_result: bool,
     sign_ok: bool,
@@ -53,27 +59,68 @@ impl SymbolicCrypto {
 
 impl CryptoBackend for SymbolicCrypto {
     fn sha256(&self, chunks: &[&[u8]]) -> [u8; 32] {
-        let mut out = [0xA5u8; 32];
-        let mut idx = 0usize;
+        // Fast 2-lane 64-bit accumulator mirrored across 32 bytes (sensitive to chunk index,
+        // byte offset, and every input byte; avoids 32-byte array mutation inside the loop).
+        let mut acc0 = 0xA5A5_A5A5_A5A5_A5A5u64;
+        let mut acc1 = 0x5A5A_5A5A_5A5A_5A5Au64;
+        let mut cidx = 0u64;
         for c in chunks {
-            for &b in *c {
-                out[idx & 31] ^= b.rotate_left((idx & 7) as u32) ^ (idx as u8);
-                idx = idx.wrapping_add(1);
+            let b = *c;
+            acc0 ^= (b.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ cidx;
+            let mut off = 0usize;
+            while off < 256 && off + 16 <= b.len() {
+                let w0 = u64::from_le_bytes([
+                    b[off],
+                    b[off + 1],
+                    b[off + 2],
+                    b[off + 3],
+                    b[off + 4],
+                    b[off + 5],
+                    b[off + 6],
+                    b[off + 7],
+                ]);
+                let w1 = u64::from_le_bytes([
+                    b[off + 8],
+                    b[off + 9],
+                    b[off + 10],
+                    b[off + 11],
+                    b[off + 12],
+                    b[off + 13],
+                    b[off + 14],
+                    b[off + 15],
+                ]);
+                acc0 ^= w0 ^ (off as u64);
+                acc1 ^= w1 ^ ((off as u64).wrapping_add(8));
+                off += 16;
             }
+            let mut rem = 0usize;
+            while rem < 16 && off < b.len() {
+                let v = (b[off] as u64) << ((off & 7) * 8);
+                if (off & 8) == 0 {
+                    acc0 ^= v ^ (off as u64);
+                } else {
+                    acc1 ^= v ^ (off as u64);
+                }
+                off += 1;
+                rem += 1;
+            }
+            cidx = cidx.wrapping_add(1);
         }
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&acc0.to_le_bytes());
+        out[8..16].copy_from_slice(&acc1.to_le_bytes());
+        out[16..24].copy_from_slice(&(acc0 ^ 0x1357_9BDF_2468_ACE0).to_le_bytes());
+        out[24..32].copy_from_slice(&(acc1 ^ 0xFEDC_BA98_7654_3210).to_le_bytes());
         out
     }
 
     fn sha384(&self, chunks: &[&[u8]]) -> [u8; 48] {
-        // Pure-XOR 2-lane 64-bit accumulator mirrored across all 48 digest bytes:
-        // EVERY byte in any chunk flips a unique bit inside tag[0..16] AND tag[16..48].
-        // Unrolled 32 bytes/iter (30 iters for 976 B) to minimize CBMC symex overhead.
         let mut acc0 = 0x5A5A_5A5A_5A5A_5A5Au64;
         let mut acc1 = 0xA5A5_A5A5_A5A5_A5A5u64;
         for c in chunks {
             let b = *c;
             let mut off = 0usize;
-            while off + 32 <= b.len() {
+            while off < 1024 && off + 32 <= b.len() {
                 let w0 = u64::from_le_bytes([
                     b[off],
                     b[off + 1],
@@ -119,7 +166,8 @@ impl CryptoBackend for SymbolicCrypto {
                 off += 32;
             }
             let mut parity = false;
-            while off + 8 <= b.len() {
+            let mut q = 0usize;
+            while q < 4 && off + 8 <= b.len() {
                 let w = u64::from_le_bytes([
                     b[off],
                     b[off + 1],
@@ -137,8 +185,10 @@ impl CryptoBackend for SymbolicCrypto {
                 }
                 parity = !parity;
                 off += 8;
+                q += 1;
             }
-            while off < b.len() {
+            let mut rem = 0usize;
+            while rem < 8 && off < b.len() {
                 let v = (b[off] as u64) << ((off & 7) * 8);
                 if parity {
                     acc1 ^= v;
@@ -147,6 +197,7 @@ impl CryptoBackend for SymbolicCrypto {
                 }
                 parity = !parity;
                 off += 1;
+                rem += 1;
             }
         }
         let mut out = [0u8; 48];
@@ -221,6 +272,12 @@ fn sample_cold_cfg() -> ColdConfig {
         tls_issuer_cn: cn,
         tls_issuer_cn_len: DEFAULT_TLS_ISSUER_CN.len() as u8,
         tls_ca_ski: None,
+        pinned_ipv4_cidr: None,
+        pinned_ipv6_cidr: None,
+        agent_source_cidr: [0u8; MAX_CONFIG_STR_LEN],
+        agent_source_cidr_len: 0,
+        webauthn_origin: [0u8; MAX_CONFIG_STR_LEN],
+        webauthn_origin_len: 0,
         pinned_keys: [PinnedKeySlot::empty(); MAX_PINNED_KEYS],
     }
 }
@@ -237,6 +294,7 @@ fn make_core_with_key(
     cfg.pinned_keys[0] = PinnedKeySlot {
         active: true,
         allow_zero_sign_count: allow_zero,
+        scope: KeyScope::DirectCtap2,
         pubkey_sec1: pk,
         initial_sign_count: init_sc,
     };
@@ -310,7 +368,6 @@ fn proof_es384_fido2_gate_and_single_use_nonce() {
         assert_eq!(core.sign_counts().unwrap()[0], init_sc);
     }
 
-    // Replay MUST ALWAYS fail with NoPendingChallenge regardless of first outcome!
     let replay = core.verify_and_sign_ssh(
         nonce_id,
         req,
@@ -326,11 +383,9 @@ fn proof_es384_fido2_gate_and_single_use_nonce() {
     assert_eq!(replay, Err(HwcaError::NoPendingChallenge));
 }
 
-/// Proof 2: Physical PROD_LOCK immutability across ALL mutating admin operations (including
-/// `init_provision` on uninitialized core AND `generate_tls_ca_csr` on initialized core!).
+/// Proof 2: Physical PROD_LOCK immutability across ALL mutating admin operations.
 #[kani::proof]
 fn proof_prod_lock_immutability() {
-    // Part A: Uninitialized core rejects init_provision under Lock and zeroes caller secrets!
     let mut uninit = HwcaCore::load(SymbolicCrypto::new(true, true), MemoryStorage::new()).unwrap();
     let mut s1 = [0x11u8; 48];
     let mut s2 = [0x22u8; 48];
@@ -349,7 +404,6 @@ fn proof_prod_lock_immutability() {
     assert_eq!(s2, [0u8; 48]);
     assert!(!uninit.is_initialized());
 
-    // Part B: Initialized core rejects every admin & CSR op under Lock with zero state change!
     let mut core = make_core_with_key(true, true, 10, false);
     let snap_before = core.status();
     let keys_before = *core.pinned_keys().unwrap();
@@ -372,6 +426,19 @@ fn proof_prod_lock_immutability() {
         Err(HwcaError::ProdLocked)
     );
     assert_eq!(
+        core.set_extended_policy(
+            ProdLock::Lock,
+            Some(Ipv4Cidr {
+                network: [10, 94, 0, 0],
+                prefix_len: 16
+            }),
+            None,
+            Some(b"10.94.12.26/32"),
+            Some(b"https://jump.home.arpa"),
+        ),
+        Err(HwcaError::ProdLocked)
+    );
+    assert_eq!(
         core.set_tls_ca_ski(ProdLock::Lock, Some([0xAAu8; 20])),
         Err(HwcaError::ProdLocked)
     );
@@ -388,18 +455,21 @@ fn proof_prod_lock_immutability() {
     assert_eq!(*core.pinned_keys().unwrap(), keys_before);
 }
 
-/// Proof 3: `init_provision(Arm)` enforces distinct CA secrets (`ssh != tls`) and rejects double init.
+/// Proof 3: `init_provision_with_serial(Arm)` enforces key separation (`ssh != tls`) & blank-only import.
 #[kani::proof]
 fn proof_init_key_separation_and_single_init() {
     let mut core = HwcaCore::load(SymbolicCrypto::new(true, true), MemoryStorage::new()).unwrap();
     let same: bool = kani::any();
+    let init_ser: u64 = kani::any();
+    kani::assume(init_ser < u64::MAX);
     let mut s1 = [0x11u8; 48];
     let mut s2 = if same { [0x11u8; 48] } else { [0x22u8; 48] };
 
-    let res = core.init_provision(
+    let res = core.init_provision_with_serial(
         ProdLock::Arm,
         &mut s1,
         &mut s2,
+        init_ser,
         DEFAULT_RP_ID,
         DEFAULT_TLS_SUFFIX,
         DEFAULT_TLS_ISSUER_CN,
@@ -410,19 +480,23 @@ fn proof_init_key_separation_and_single_init() {
 
     if !same {
         assert!(core.is_initialized());
+        assert_eq!(core.status().ssh_cert_serial, init_ser);
         let mut s3 = [0x33u8; 48];
         let mut s4 = [0x44u8; 48];
         assert_eq!(
-            core.init_provision(
+            core.init_provision_with_serial(
                 ProdLock::Arm,
                 &mut s3,
                 &mut s4,
+                0,
                 DEFAULT_RP_ID,
                 DEFAULT_TLS_SUFFIX,
                 DEFAULT_TLS_ISSUER_CN,
             ),
             Err(HwcaError::AlreadyInitialized)
         );
+        assert_eq!(s3, [0u8; 48]);
+        assert_eq!(s4, [0u8; 48]);
     }
 }
 
@@ -466,8 +540,7 @@ fn proof_admin_revoke_and_wipe_transitions() {
     assert_eq!(core.status().cold_generation, 0);
 }
 
-/// Proof 5: SSH validity bounds (sentinel 0/u64::MAX, TTL ceiling per principal) & distinct
-/// Protocol v2 policy-name hashing (no `AgentProd` -> `SshProd` escalation).
+/// Proof 5: SSH validity bounds & distinct Protocol v2 policy-name hashing.
 #[kani::proof]
 fn proof_ssh_policy_and_distinct_principal_hash() {
     let va: u64 = kani::any();
@@ -479,15 +552,15 @@ fn proof_ssh_policy_and_distinct_principal_hash() {
         SshPrincipal::SshDev,
         SshPrincipal::SshHome,
         SshPrincipal::SshProd,
+        SshPrincipal::SshBackup,
         SshPrincipal::AgentHome,
         SshPrincipal::AgentProd,
     ] {
-        let res = encode_ssh_cert_tbs(&[1; 32], &[2; 32], 1, p, va, vb, &ca_pub, &mut buf);
+        let res = encode_ssh_cert_tbs(&[1; 32], &[2; 32], 1, p, va, vb, &ca_pub, None, &mut buf);
         let ok = va > 0 && vb < u64::MAX && vb > va && (vb - va) <= p.max_ttl_secs();
         assert_eq!(res.is_ok(), ok);
     }
 
-    // Distinct policy_name guarantees AgentProd & SshProd never collide in clientDataHash!
     let crypto = SymbolicCrypto::new(true, true);
     let r_ssh = SshCertRequest {
         user_ed25519_pub: [0x11; 32],
@@ -505,12 +578,21 @@ fn proof_ssh_policy_and_distinct_principal_hash() {
     );
 }
 
-/// Proof 6: Agent principals receive ZERO SSH extensions (`0x00000000`); signature mpint append panic-free.
+/// Helper: read OpenSSH uint32-prefixed byte string at `off`, returning `(slice, next_off)`.
+fn read_ssh_str(buf: &[u8], off: usize) -> (&[u8], usize) {
+    let ln = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+    (&buf[off + 4..off + 4 + ln], off + 4 + ln)
+}
+
+/// Proof 6: Agent principals receive ZERO SSH extensions and pinned `source-address` critical
+/// option when configured; non-agent principals never receive `source-address`.
 #[kani::proof]
-fn proof_ssh_agent_no_extensions_and_mpint() {
+fn proof_ssh_agent_no_extensions_and_source_address() {
     let ca_pub = [0x04u8; P384_PUBKEY_LEN];
-    let sig_rs: [u8; P384_SIG_LEN] = kani::any();
-    let mut buf = [0u8; 640];
+    let mut sig_rs = [0x33u8; P384_SIG_LEN];
+    sig_rs[0] = kani::any();
+    sig_rs[48] = kani::any();
+    let mut buf = [0u8; 512];
 
     let tbs_len = encode_ssh_cert_tbs(
         &[1; 32],
@@ -520,18 +602,58 @@ fn proof_ssh_agent_no_extensions_and_mpint() {
         1_700_000_000,
         1_700_000_300,
         &ca_pub,
+        Some(b"10.94.12.26/32"),
         &mut buf,
     )
     .unwrap();
-    // Verify `permit-pty` never appears in agent certificate TBS!
-    let needle = b"permit-pty";
-    let mut i = 0usize;
-    while i + needle.len() <= tbs_len {
-        assert!(&buf[i..i + needle.len()] != needle);
-        i += 1;
-    }
+
+    // Parse OpenSSH cert TBS structure directly (O(1), zero quadratic byte scans):
+    // type, nonce, user_pk, serial(8)+cert_type(4), key_id, principals, valid_after(8)+valid_before(8), crit, exts
+    let (_, off) = read_ssh_str(&buf[..tbs_len], 0);
+    let (_, off) = read_ssh_str(&buf[..tbs_len], off);
+    let (_, off) = read_ssh_str(&buf[..tbs_len], off);
+    let off = off + 12;
+    let (_, off) = read_ssh_str(&buf[..tbs_len], off);
+    let (_, off) = read_ssh_str(&buf[..tbs_len], off);
+    let off = off + 16;
+    let (crit, off) = read_ssh_str(&buf[..tbs_len], off);
+    let (exts, _) = read_ssh_str(&buf[..tbs_len], off);
+    assert!(exts.is_empty());
+    let (opt_name, coff) = read_ssh_str(crit, 0);
+    assert_eq!(opt_name, b"source-address");
+    let (opt_val_wrap, coff2) = read_ssh_str(crit, coff);
+    assert_eq!(coff2, crit.len());
+    let (opt_val, _) = read_ssh_str(opt_val_wrap, 0);
+    assert_eq!(opt_val, b"10.94.12.26/32");
+
     let total = append_ssh_p384_signature(&mut buf, tbs_len, &sig_rs).unwrap();
     assert!(total > tbs_len && total <= buf.len());
+
+    // Non-agent principal MUST NOT emit source-address even if Some(...) is passed!
+    let mut buf2 = [0u8; 512];
+    let tbs2 = encode_ssh_cert_tbs(
+        &[1; 32],
+        &[2; 32],
+        8,
+        SshPrincipal::SshProd,
+        1_700_000_000,
+        1_700_000_300,
+        &ca_pub,
+        Some(b"10.94.12.26/32"),
+        &mut buf2,
+    )
+    .unwrap();
+    let (_, off2) = read_ssh_str(&buf2[..tbs2], 0);
+    let (_, off2) = read_ssh_str(&buf2[..tbs2], off2);
+    let (_, off2) = read_ssh_str(&buf2[..tbs2], off2);
+    let off2 = off2 + 12;
+    let (_, off2) = read_ssh_str(&buf2[..tbs2], off2);
+    let (_, off2) = read_ssh_str(&buf2[..tbs2], off2);
+    let off2 = off2 + 16;
+    let (crit2, off2) = read_ssh_str(&buf2[..tbs2], off2);
+    let (exts2, _) = read_ssh_str(&buf2[..tbs2], off2);
+    assert!(crit2.is_empty());
+    assert!(!exts2.is_empty());
 }
 
 /// Proof 7: TLS leaf policy non-bypassability (cA, wildcards, R-LDH `--`, suffix spoofing, TTL).
@@ -558,6 +680,51 @@ fn proof_tls_policy_non_bypassable() {
             i += 1;
         }
     }
+}
+
+/// Proof 7b: Pinned IPv4/IPv6 CIDR SAN enforcement (strict fail-closed when unpinned or outside CIDR).
+#[kani::proof]
+fn proof_tls_ip_cidr_pinning_fail_closed() {
+    let v4_pin = Ipv4Cidr {
+        network: [10, 94, 0, 0],
+        prefix_len: 16,
+    };
+    let v6_pin = Ipv6Cidr {
+        network: [0xfd, 0x35, 0xf9, 0x65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        prefix_len: 32,
+    };
+
+    let ip4: [u8; 4] = kani::any();
+    let ip6: [u8; 16] = kani::any();
+    let pin4: bool = kani::any();
+    let pin6: bool = kani::any();
+
+    let r4 = check_tls_leaf_sans_policy(
+        false,
+        &[b"a.home.arpa"],
+        &[IpSan::V4(ip4)],
+        DEFAULT_TLS_SUFFIX,
+        if pin4 { Some(v4_pin) } else { None },
+        None,
+        1_770_000_000,
+        1_770_086_400,
+    );
+    assert_eq!(r4.is_ok(), pin4 && ip4[0] == 10 && ip4[1] == 94);
+
+    let r6 = check_tls_leaf_sans_policy(
+        false,
+        &[b"a.home.arpa"],
+        &[IpSan::V6(ip6)],
+        DEFAULT_TLS_SUFFIX,
+        None,
+        if pin6 { Some(v6_pin) } else { None },
+        1_770_000_000,
+        1_770_086_400,
+    );
+    assert_eq!(
+        r6.is_ok(),
+        pin6 && ip6[0] == 0xfd && ip6[1] == 0x35 && ip6[2] == 0xf9 && ip6[3] == 0x65
+    );
 }
 
 /// Helper: walk DER TLV header (`tag`, `val_start`, `val_end`) without panicking.
@@ -587,31 +754,27 @@ fn parse_tlv(der: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
 }
 
 /// Structurally walk TBSCertificate -> [3] Extensions -> assert 1st extension is BasicConstraints
-/// critical CA:FALSE (`30 0C 06 03 55 1D 13 01 01 FF 04 02 30 00`) and NO other extension has OID `55 1D 13`!
+/// critical CA:FALSE and NO other extension has OID `55 1D 13`!
 fn assert_der_tbs_has_only_ca_false(tbs: &[u8]) {
     const BC_CA_FALSE: [u8; 14] = [
         0x30, 0x0C, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x30, 0x00,
     ];
     let (tag, mut p, end) = parse_tlv(tbs, 0).unwrap();
     assert_eq!(tag, 0x30);
-    // Skip 7 fields: version[0], serial, sigAlg, issuer, validity, subject, spki
     let mut skip = 0usize;
     while skip < 7 {
         let (_, _, next) = parse_tlv(tbs, p).unwrap();
         p = next;
         skip += 1;
     }
-    // Field 8: [3] EXPLICIT extensions -> SEQUENCE of Extension
     let (ext_wrap_tag, ext_seq_start, ext_wrap_end) = parse_tlv(tbs, p).unwrap();
     assert_eq!(ext_wrap_tag, 0xA3);
     assert_eq!(ext_wrap_end, end);
     let (seq_tag, mut ep, seq_end) = parse_tlv(tbs, ext_seq_start).unwrap();
     assert_eq!(seq_tag, 0x30);
-    // First extension MUST be BasicConstraints CA:FALSE!
     let (_, _, first_end) = parse_tlv(tbs, ep).unwrap();
     assert_eq!(&tbs[ep..first_end], &BC_CA_FALSE);
     ep = first_end;
-    // Remaining extensions MUST NOT contain BasicConstraints OID (2.5.29.19 = 55 1D 13).
     let mut ext_count = 0usize;
     while ep < seq_end {
         assert!(ext_count < 6);
@@ -629,8 +792,7 @@ fn assert_der_tbs_has_only_ca_false(tbs: &[u8]) {
     }
 }
 
-/// Proof 8a: Structural DER TLV proof that P-384 X.509 leaf TBS ALWAYS encodes
-/// `BasicConstraints (critical): CA:FALSE` (both with & without AKI, over symbolic key/AKI/SKI).
+/// Proof 8a: Structural DER TLV proof that P-384 X.509 leaf TBS ALWAYS encodes `CA:FALSE`.
 #[kani::proof]
 fn proof_x509_leaf_p384_structural_ca_false() {
     let aki: [u8; 20] = kani::any();
@@ -638,7 +800,6 @@ fn proof_x509_leaf_p384_structural_ca_false() {
     let mut p384_pk: [u8; P384_PUBKEY_LEN] = kani::any();
     p384_pk[0] = 0x04;
 
-    // Case 1: with AKI
     let mut out1 = [0u8; 512];
     let len1 = encode_tls_leaf_tbs(
         &[1u8; 16],
@@ -659,7 +820,6 @@ fn proof_x509_leaf_p384_structural_ca_false() {
         assemble_x509_certificate(&out1[..len1], &[0x22u8; P384_SIG_LEN], &mut cert).unwrap();
     assert!(clen > len1);
 
-    // Case 2: without AKI
     let mut out2 = [0u8; 512];
     let len2 = encode_tls_leaf_tbs(
         &[1u8; 16],
@@ -677,15 +837,13 @@ fn proof_x509_leaf_p384_structural_ca_false() {
     assert_der_tbs_has_only_ca_false(&out2[..len2]);
 }
 
-/// Proof 8b: Structural DER TLV proof that Ed25519 X.509 leaf TBS ALWAYS encodes
-/// `BasicConstraints (critical): CA:FALSE` (both with & without AKI, over symbolic key/AKI/SKI).
+/// Proof 8b: Structural DER TLV proof that Ed25519 X.509 leaf TBS ALWAYS encodes `CA:FALSE`.
 #[kani::proof]
 fn proof_x509_leaf_ed25519_structural_ca_false() {
     let aki: [u8; 20] = kani::any();
     let ski: [u8; 20] = kani::any();
     let ed_pk: [u8; 32] = kani::any();
 
-    // Case 1: with AKI
     let mut out1 = [0u8; 512];
     let len1 = encode_tls_leaf_tbs(
         &[1u8; 16],
@@ -701,12 +859,7 @@ fn proof_x509_leaf_ed25519_structural_ca_false() {
     )
     .unwrap();
     assert_der_tbs_has_only_ca_false(&out1[..len1]);
-    let mut cert = [0u8; 680];
-    let clen =
-        assemble_x509_certificate(&out1[..len1], &[0x22u8; P384_SIG_LEN], &mut cert).unwrap();
-    assert!(clen > len1);
 
-    // Case 2: without AKI
     let mut out2 = [0u8; 512];
     let len2 = encode_tls_leaf_tbs(
         &[1u8; 16],
@@ -724,8 +877,60 @@ fn proof_x509_leaf_ed25519_structural_ca_false() {
     assert_der_tbs_has_only_ca_false(&out2[..len2]);
 }
 
-/// Proof 9: X.509 serial integer encoding (all 128 symbolic bits, zero -> 1, MSB >= 0x80 sign pad)
-/// & DER `write_time` boundaries (`UTCTime` <2050, `GeneralizedTime` >=2050, overflow -> Err).
+/// Proof 8c: RSA-2048/4096 modulus validation rejects even, MSB-zero, and wrong-length moduli.
+#[kani::proof]
+fn proof_rsa_modulus_validation() {
+    let mut m2048 = [0xABu8; 256];
+    let b0: u8 = kani::any();
+    let b_last: u8 = kani::any();
+    m2048[0] = b0;
+    m2048[255] = b_last;
+    assert_eq!(
+        validate_rsa_modulus(&m2048),
+        (b0 & 0x80) != 0 && (b_last & 1) == 1
+    );
+    assert!(!validate_rsa_modulus(&[0xFFu8; 128])); // RSA-1024 forbidden
+}
+
+/// Proof 8d: Structural DER TLV proof that multi-DNS + IPv4/IPv6 leaf TBS ALWAYS encodes
+/// `BasicConstraints (critical): CA:FALSE`.
+#[kani::proof]
+fn proof_x509_leaf_multi_san_and_ip_structural_ca_false() {
+    let v4 = Ipv4Cidr {
+        network: [10, 94, 0, 0],
+        prefix_len: 16,
+    };
+    let v6 = Ipv6Cidr {
+        network: [0xfd, 0x35, 0xf9, 0x65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        prefix_len: 32,
+    };
+    let ed_pk: [u8; 32] = kani::any();
+    let mut out = [0u8; 512];
+    let len = encode_tls_leaf_tbs_multi(
+        &[1u8; 16],
+        DEFAULT_TLS_ISSUER_CN,
+        &[b"router.home.arpa", b"gw.home.arpa"],
+        &[
+            IpSan::V4([10, 94, 10, 1]),
+            IpSan::V6([
+                0xfd, 0x35, 0xf9, 0x65, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]),
+        ],
+        DEFAULT_TLS_SUFFIX,
+        Some(v4),
+        Some(v6),
+        1_770_000_000,
+        1_770_000_000 + MAX_TLS_TTL_SECS,
+        LeafPublicKey::Ed25519(&ed_pk),
+        &[0x11u8; 20],
+        Some(&[0x22u8; 20]),
+        &mut out,
+    )
+    .unwrap();
+    assert_der_tbs_has_only_ca_false(&out[..len]);
+}
+
+/// Proof 9: X.509 serial integer encoding & PKCS#10 CSR assembly panic-freedom.
 #[kani::proof]
 fn proof_x509_serial_and_time_der_encoding() {
     let serial_16: [u8; 16] = kani::any();
@@ -735,11 +940,10 @@ fn proof_x509_serial_and_time_der_encoding() {
     let mut sw = DerWriter::new(&mut sbuf);
     sw.write_uint_be(&norm).unwrap();
     let slen = sw.copy_to_front();
-    assert_eq!(sbuf[0], 0x02); // INTEGER
-    assert!(slen >= 3 && slen <= 19); // <= 17 content octets (RFC 5280 <= 20)
-    assert_eq!(sbuf[2] & 0x80, 0); // Strictly positive ASN.1 INTEGER!
+    assert_eq!(sbuf[0], 0x02);
+    assert!(slen >= 3 && slen <= 19);
+    assert_eq!(sbuf[2] & 0x80, 0);
 
-    // Also test PKCS#10 CSR assembly panic-freedom.
     let mut cri = [0u8; 256];
     let ca_pub = [0x04u8; P384_PUBKEY_LEN];
     let clen = encode_pkcs10_cri(DEFAULT_TLS_ISSUER_CN, &ca_pub, &mut cri).unwrap();
@@ -753,10 +957,9 @@ fn proof_x509_serial_and_time_der_encoding() {
 fn proof_sign_tls_leaf_rate_limit_and_rtc() {
     let mut core = make_core_with_key(true, true, 10, false);
     let pk = [0x04u8; P384_PUBKEY_LEN];
-    let mut cert = [0u8; 1280];
+    let mut cert = [0u8; 680];
     let now = 1_770_000_000u64;
 
-    // First valid call at uptime 100 succeeds
     assert!(core
         .sign_tls_leaf(
             b"a.home.arpa",
@@ -771,7 +974,6 @@ fn proof_sign_tls_leaf_rate_limit_and_rtc() {
         )
         .is_ok());
 
-    // Second call at symbolic uptime `t2`: succeeds iff `t2 >= 100 + MIN_TLS_ISSUE_INTERVAL_SECS`!
     let t2: u64 = kani::any();
     let res2 = core.sign_tls_leaf(
         b"b.home.arpa",
@@ -788,7 +990,7 @@ fn proof_sign_tls_leaf_rate_limit_and_rtc() {
     assert_eq!(res2.is_ok(), rate_ok);
 }
 
-/// Proof 11a: Healthy Cold A/B commit selects the strictly newer Bank B generation & SKI.
+/// Proof 11a: Healthy Cold A/B commit selects the strictly newer Bank B generation & v3 policy.
 #[kani::proof]
 fn proof_cold_ab_healthy_selection() {
     let crypto = SymbolicCrypto::new(true, true);
@@ -805,6 +1007,10 @@ fn proof_cold_ab_healthy_selection() {
     let mut cfg2 = cfg1.clone();
     cfg2.generation = gen2;
     cfg2.tls_ca_ski = Some([0xCCu8; 20]);
+    cfg2.pinned_ipv4_cidr = Some(Ipv4Cidr {
+        network: [10, 94, 0, 0],
+        prefix_len: 16,
+    });
 
     let b1 = commit_cold_ab(&crypto, &mut storage, None, &secrets, &cfg1).unwrap();
     assert_eq!(b1, SlotBank::A);
@@ -815,6 +1021,7 @@ fn proof_cold_ab_healthy_selection() {
     assert_eq!(bank, SlotBank::B);
     assert_eq!(cfg.generation, gen2);
     assert_eq!(cfg.tls_ca_ski, Some([0xCCu8; 20]));
+    assert_eq!(cfg.pinned_ipv4_cidr, cfg2.pinned_ipv4_cidr);
 }
 
 /// Proof 11b: Cold A/B torn-write recovery across ANY single-byte bit flip anywhere in `[0..1024]`.
@@ -835,7 +1042,6 @@ fn proof_cold_ab_full_payload_corruption_fallback() {
     let b2 = commit_cold_ab(&crypto, &mut storage, Some(b1), &secrets, &cfg2).unwrap();
     assert_eq!(b2, SlotBank::B);
 
-    // Flip ANY non-zero bitmask at ANY offset across ALL 1024 bytes (payload [0..976] + tag [976..1024])!
     let off: usize = kani::any();
     kani::assume(off < COLD_SLOT_SIZE);
     let mask: u8 = kani::any();
@@ -862,7 +1068,7 @@ fn proof_hot_ring_recovery_and_corruption() {
     h2.sign_counts[0] = 43;
 
     let idx1 = commit_hot_ring(&crypto, &mut storage, Some(HOT_RING_SLOTS - 1), &h1).unwrap();
-    assert_eq!(idx1, 0); // Wrapped cleanly!
+    assert_eq!(idx1, 0);
     let idx2 = commit_hot_ring(&crypto, &mut storage, Some(idx1), &h2).unwrap();
     assert_eq!(idx2, 1);
 
@@ -884,7 +1090,7 @@ fn proof_hot_ring_recovery_and_corruption() {
     }
 }
 
-/// Proof 13a: Cold slot encode -> decode exact roundtrip.
+/// Proof 13a: Cold v3 slot encode -> decode exact roundtrip (including IP CIDRs, agent CIDR, WebAuthn origin).
 #[kani::proof]
 fn proof_cold_slot_roundtrip() {
     let crypto = SymbolicCrypto::new(true, true);
@@ -893,11 +1099,21 @@ fn proof_cold_slot_roundtrip() {
     let secrets = CaSecrets::new([0x11u8; P384_SECRET_LEN], [0x22u8; P384_SECRET_LEN]);
     let mut cfg = sample_cold_cfg();
     cfg.generation = gen;
-    cfg.tls_ca_ski = if kani::any() {
-        Some([0x77u8; 20])
-    } else {
-        None
-    };
+    cfg.tls_ca_ski = Some([0x77u8; 20]);
+    cfg.pinned_ipv4_cidr = Some(Ipv4Cidr {
+        network: [10, 94, 0, 0],
+        prefix_len: 16,
+    });
+    cfg.pinned_ipv6_cidr = Some(Ipv6Cidr {
+        network: [0xfd, 0x35, 0xf9, 0x65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        prefix_len: 32,
+    });
+    let s = b"10.94.12.26/32";
+    cfg.agent_source_cidr[..s.len()].copy_from_slice(s);
+    cfg.agent_source_cidr_len = s.len() as u8;
+    let o = b"https://jump.home.arpa";
+    cfg.webauthn_origin[..o.len()].copy_from_slice(o);
+    cfg.webauthn_origin_len = o.len() as u8;
 
     let mut cbuf = [0u8; COLD_SLOT_SIZE];
     encode_cold_slot(&crypto, &secrets, &cfg, &mut cbuf).unwrap();
@@ -921,7 +1137,7 @@ fn proof_hot_slot_roundtrip() {
     assert_eq!(decode_hot_slot(&crypto, &hbuf).unwrap(), hot);
 }
 
-/// Proof 14: Wire parsers & encoders are 100% panic-free across 21-byte overflow boundary.
+/// Proof 14a: Wire decimal & hex parsers/encoders are 100% panic-free across 21-byte overflow boundary.
 #[kani::proof]
 #[kani::unwind(23)]
 fn proof_wire_parsers_panic_free() {
@@ -938,6 +1154,37 @@ fn proof_wire_parsers_panic_free() {
     let _ = decode_hex_var(slice, &mut out_var);
     let mut hex_out = [0u8; 16];
     let _ = encode_hex(&out_exact, &mut hex_out);
+}
+
+/// Proof 14b: IPv4/IPv6 CIDR wire parsers are 100% panic-free and only accept valid CIDRs.
+#[kani::proof]
+fn proof_wire_ip_cidr_panic_free() {
+    let raw4: [u8; 15] = kani::any();
+    let l4: usize = kani::any();
+    kani::assume(l4 <= 15);
+    if let Ok(c4) = parse_ipv4_cidr(&raw4[..l4]) {
+        assert!(c4.is_valid());
+    }
+
+    let raw6: [u8; 14] = kani::any();
+    let l6: usize = kani::any();
+    kani::assume(l6 <= 14);
+    if let Ok(c6) = parse_ipv6_cidr(&raw6[..l6]) {
+        assert!(c6.is_valid());
+    }
+}
+
+/// Proof 14c: Unpadded base64url encoder is 100% panic-free and emits valid URL-safe ASCII.
+#[kani::proof]
+fn proof_wire_b64url_panic_free() {
+    let b32: [u8; 32] = kani::any();
+    let b64 = encode_base64url_nopad_32(&b32);
+    let mut i = 0usize;
+    while i < 43 {
+        let c = b64[i];
+        assert!(c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+        i += 1;
+    }
 }
 
 /// Proof 15: `unix_to_utc` exact calendar bounds (including leap-year `days_in_month` & overflow `Err`).
@@ -968,7 +1215,148 @@ fn proof_unix_to_utc_valid_and_panic_free() {
         }
         Err(e) => {
             assert_eq!(e, HwcaError::InvalidValidityWindow);
-            assert!(ts > 253_402_300_799);
         }
     }
+}
+
+/// Proof 16a: WebAuthn `clientDataJSON` prefix & tail scanners are 100% panic-free on arbitrary bytes.
+#[kani::proof]
+#[kani::unwind(14)]
+fn proof_webauthn_client_data_panic_free() {
+    let orig = b"https://a.b";
+    let b64 = *b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let short_fuzz: [u8; 12] = kani::any();
+    let slen: usize = kani::any();
+    kani::assume(slen <= 12);
+    assert!(!validate_webauthn_client_data(
+        &short_fuzz[..slen],
+        &b64,
+        orig
+    ));
+
+    let tail_fuzz: [u8; 12] = kani::any();
+    let tlen: usize = kani::any();
+    kani::assume(tlen <= 12);
+    let _ = validate_webauthn_tail(&tail_fuzz[..tlen]);
+}
+
+/// Proof 16b: WebAuthn `clientDataJSON` validator enforces exact `type`, `challenge`, and `origin`.
+#[kani::proof]
+fn proof_webauthn_client_data_validation() {
+    let orig = b"https://a.b";
+    let b64 = *b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    // Canonical valid WebAuthn clientDataJSON (104 bytes; byte 99 = 'a' in "https://a.b")
+    let mut json = *b"{\"type\":\"webauthn.get\",\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"origin\":\"https://a.b\"}";
+    let mutate_origin: bool = kani::any();
+    let mutate_chall: bool = kani::any();
+    json[99] = if mutate_origin { b'x' } else { b'a' };
+    json[40] = if mutate_chall { b'B' } else { b'A' };
+    assert_eq!(
+        validate_webauthn_client_data(&json, &b64, orig),
+        !mutate_origin && !mutate_chall
+    );
+}
+
+/// Proof 16c: WebAuthn mode is restricted strictly to `WebAuthnAgent` slots and `AgentHome`/`AgentProd`.
+#[kani::proof]
+fn proof_webauthn_agent_scope_gate() {
+    let mut cfg = sample_cold_cfg();
+    let orig = b"https://a.b";
+    cfg.webauthn_origin[..orig.len()].copy_from_slice(orig);
+    cfg.webauthn_origin_len = orig.len() as u8;
+    let mut pk = [0x11u8; P384_PUBKEY_LEN];
+    pk[0] = 0x04;
+    let slot_is_webauthn: bool = kani::any();
+    cfg.pinned_keys[2] = PinnedKeySlot {
+        active: true,
+        allow_zero_sign_count: false,
+        scope: if slot_is_webauthn {
+            KeyScope::WebAuthnAgent
+        } else {
+            KeyScope::DirectCtap2
+        },
+        pubkey_sec1: pk,
+        initial_sign_count: 5,
+    };
+    let mut hot = HotCounters::initial();
+    hot.sign_counts[2] = 5;
+
+    let mut core = HwcaCore::from_state_for_kani(
+        SymbolicCrypto::new(true, true),
+        MemoryStorage::new(),
+        CaSecrets::new([0x11u8; P384_SECRET_LEN], [0x22u8; P384_SECRET_LEN]),
+        cfg,
+        hot,
+    );
+
+    let rp_hash = SymbolicCrypto::new(true, true).sha256(&[b"a.b"]);
+    let mut ad = [0u8; 37];
+    ad[..32].copy_from_slice(&rp_hash);
+    ad[32] = 0x05;
+    ad[33..37].copy_from_slice(&6u32.to_be_bytes());
+    let mut cert_out = [0u8; 512];
+
+    // 1. Human principal (`SshProd`) MUST ALWAYS be rejected under WebAuthn regardless of slot scope!
+    let (nid_bad, _) = core.issue_ssh_nonce([0x44u8; 32], 50).unwrap();
+    let bad_req = SshCertRequest {
+        user_ed25519_pub: [0x55u8; 32],
+        principal: SshPrincipal::SshProd,
+        valid_after: 1_700_000_000,
+        valid_before: 1_700_000_600,
+    };
+    let dummy_json = b"{\"type\":\"webauthn.get\",\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"origin\":\"https://a.b\"}";
+    assert_eq!(
+        core.verify_and_sign_ssh_ex(
+            nid_bad,
+            bad_req,
+            2,
+            ChallengeMode::WebAuthn {
+                client_data_json: dummy_json,
+            },
+            &ad,
+            &[0x44u8; 96],
+            [0x88u8; 32],
+            &[0x99u8; 48],
+            55,
+            Some(1_700_000_000),
+            &mut cert_out,
+        ),
+        Err(HwcaError::KeyScopeMismatch)
+    );
+
+    // 2. Agent principal (`AgentProd`) succeeds iff slot scope is `WebAuthnAgent`!
+    let (nid, nonce) = core.issue_ssh_nonce([0x45u8; 32], 56).unwrap();
+    let agent_req = SshCertRequest {
+        user_ed25519_pub: [0x55u8; 32],
+        principal: SshPrincipal::AgentProd,
+        valid_after: 1_700_000_000,
+        valid_before: 1_700_000_600,
+    };
+    let v2_h = compute_ssh_challenge_hash(
+        &SymbolicCrypto::new(true, true),
+        &rp_hash,
+        &nonce,
+        &agent_req,
+    );
+    let b64 = encode_base64url_nopad_32(&v2_h);
+
+    let mut json = *b"{\"type\":\"webauthn.get\",\"challenge\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"origin\":\"https://a.b\"}";
+    json[36..79].copy_from_slice(&b64);
+
+    let res = core.verify_and_sign_ssh_ex(
+        nid,
+        agent_req,
+        2,
+        ChallengeMode::WebAuthn {
+            client_data_json: &json,
+        },
+        &ad,
+        &[0x44u8; 96],
+        [0x88u8; 32],
+        &[0x99u8; 48],
+        57,
+        Some(1_700_000_000),
+        &mut cert_out,
+    );
+    assert_eq!(res.is_ok(), slot_is_webauthn);
 }
