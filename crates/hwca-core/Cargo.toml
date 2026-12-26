@@ -1,0 +1,21 @@
+[package]
+name = "hwca-core"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Formally verified #![no_std] policy-enforcing hardware Certificate Authority core (P-384 / SHA-384 / CTAP2 ES384)"
+
+[features]
+default = ["real-crypto"]
+real-crypto = ["dep:p384", "dep:ecdsa", "dep:sha2"]
+
+[dependencies]
+ecdsa = { version = "0.16", default-features = false, features = ["hazmat"], optional = true }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+subtle = { version = "2.6", default-features = false, features = ["core_hint_black_box"] }
+zeroize = { version = "1.8", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+          targets: riscv32imac-unknown-none-elf
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (real-crypto & no-default-features)
+        run: |
+          cargo clippy --locked -p hwca-core --all-targets -- -D warnings
+          cargo clippy --locked -p hwca-core --no-default-features -- -D warnings
+      - name: Run hwca-core unit tests (with OpenSSH ssh-keygen & OpenSSL 3-tier verify)
+        run: cargo test --locked -p hwca-core -- --nocapture
+      - name: Check #![no_std] RISC-V bare-metal builds (real-crypto & no-default-features)
+        run: |
+          cargo check --locked -p hwca-core --target riscv32imac-unknown-none-elf
+          cargo check --locked -p hwca-core --no-default-features --target riscv32imac-unknown-none-elf
+      - name: Run Python host script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
+        with:
+          command: cargo kani -p hwca-core --no-default-features -j --output-format terse

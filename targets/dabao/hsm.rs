@@ -1,0 +1,1313 @@
+#![deny(unsafe_code)]
+
+//! Baochip Dabao (`Baochip-1x` RISC-V) hardened target glue for `hwca-core` v0.2.0.
+//!
+//! Hardware primitives wired to the Kani-verified `#![no_std]` / `#![forbid(unsafe_code)]` core:
+//! - **Crypto:** Delegates directly to `hwca_core::RealCrypto` (pure-Rust P-384 + SHA-384 +
+//!   SHA-256 + hedged RFC 6979 §3.6 + low-`s` + verify-after-sign + zero MMIO DMA residue).
+//!   CA signing executes inside `critical_section::with` followed by a 2 KiB stack scrubber.
+//! - **Health-Tested RO-TRNG:** Baochip-1x ring-oscillator TRNG (`utra::trng`) with 50 ms warmup
+//!   + 32-word discard, bounded poll timeout, `SFR_BUF` guardband reads, continuous NIST SP 800-90B
+//!   Repetition Count & bit-balance checks, and chip `UUID` mixing through SHA-384.
+//! - **Hardware Monotonic Uptime:** Baochip-1x ARM PrimeCell PL031 1 Hz RTC (`0x4006_1000`) drives
+//!   60 s Protocol v2 SSH nonce expiry, 10 s TLS rate limiting, and 10 s cold-boot TLS cooldown.
+//! - **Bootloader Posture Enforcement:** Reads `BootWaitCoding` from Baochip-1x one-way counters.
+//!   Refuses SSH and TLS signing when `BootWaitCoding::Enable` unless `ProdLock::Arm` is asserted
+//!   (prevents a compromised USB host from power-cycling into `boot1` in production).
+//! - **Physical `PROD_LOCK` (`PB1`, Dabao Pin 29):**
+//!   - Default (`bare-jumper`): internal pull-up ENABLED; open/HIGH = `Lock`, jumpered to Pin 28
+//!     `GND` (LOW) = `Arm`.
+//!   - Feature `carrier-v16`: Carrier PCB Rev v1.6 `SW1` SPDT with external 100k pull-down;
+//!     internal pull-up DISABLED; LOW = `Lock`, HIGH = `Arm`.
+//!   - Clears `SFR_PIOSEL` bit 1 (`PB1`), settles >=10 ms at boot, re-asserts pin config before
+//!     sampling, and requires 16/16 timer+jitter-spaced samples plus an independent post-check.
+//! - **Power-Loss-Safe Split Cold A/B + 16-Slot Hot Ring RRAM Persistence:**
+//!   - Cold Bank A: offset `0x3B_E000` (`0x603B_E000..0x603B_E400`, 1024 B)
+//!   - Cold Bank B: offset `0x3B_F000` (`0x603B_F000..0x603B_F400`, 1024 B)
+//!   - Hot Ring (16 x 64 B = 1024 B): offset `0x3C_0000` (`0x603C_0000..0x603C_0400`)
+//!   All writes run inside `critical_section::with` and read-back verify after `cache_flush()`.
+
+#[cfg(any(
+    feature = "dabao-selftest",
+    feature = "bao1x-bio",
+    feature = "bao1x-trng",
+    feature = "factory-utils",
+    feature = "ci-security",
+    feature = "spim-tests",
+    feature = "redteam",
+    feature = "trng-debug",
+    feature = "verbose-debug",
+    feature = "verilator-only",
+))]
+compile_error!("hwca production firmware forbids debug, selftest, redteam, or verilator features");
+
+use alloc::string::String;
+use bao1x_api::{BootWaitCoding, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue, UUID};
+use bao1x_hal::acram::{OneWayCounter, SlotManager};
+use bao1x_hal::iox::Iox;
+use bao1x_hal::rram::Reram;
+use bao1x_hal::rtc;
+use bao1x_hal::sce::trng::{Analog, Config, EntropySource, Status};
+use base64::{engine::general_purpose, Engine as _};
+use digest::Digest;
+use hwca_core::ssh_cert::encode_p384_pubkey_blob;
+use hwca_core::storage::{
+    SlotBank, StorageBackend, COLD_SLOT_SIZE, HOT_RING_SLOTS, HOT_SLOT_SIZE,
+};
+use hwca_core::wire::{
+    decode_hex_exact, decode_hex_var, encode_hex, parse_u32_dec, parse_u64_dec, parse_usize_dec,
+};
+use hwca_core::x509::LeafPublicKey;
+use hwca_core::{
+    check_tls_leaf_policy, CryptoBackend, HwcaCore, HwcaError, ProdLock, RealCrypto,
+    SshCertRequest, SshPrincipal, DEFAULT_RP_ID, DEFAULT_TLS_ISSUER_CN, DEFAULT_TLS_SUFFIX,
+    P384_PUBKEY_LEN, P384_SECRET_LEN, P384_SIG_LEN,
+};
+use sha2::Sha384;
+use utralib::{utra, CSR};
+use zeroize::Zeroizing;
+
+/// Dabao physical `PROD_LOCK` pin: Pin 29 = `PB1` (directly adjacent to Pin 28 = `GND`).
+const PROD_LOCK_PORT: IoxPort = IoxPort::PB;
+const PROD_LOCK_PIN: u8 = 1;
+
+/// Dedicated split Cold A/B + Hot 16-slot Ring RRAM offsets (relative to `HW_RERAM_MEM = 0x6000_0000`).
+/// Safely outside `boot0`/`boot1`/`baremetal` (`0x6000_0000..0x600A_0000`) and outside
+/// `ONEWAY`/ACRAM/DATA slots (`0x603D_A000+`), all strictly 32-byte aligned.
+const RRAM_COLD_A_OFFSET: usize = 0x3B_E000;
+const RRAM_COLD_B_OFFSET: usize = 0x3B_F000;
+const RRAM_HOT_RING_OFFSET: usize = 0x3C_0000;
+
+/// Cold-boot cooldown before locked TLS leaf issuance (seconds). Ensures rapid host-driven
+/// power-cycling can never outpace `hwca_core::MIN_TLS_ISSUE_INTERVAL_SECS` (10 s).
+const COLD_BOOT_TLS_COOLDOWN_SECS: u64 = 10;
+
+/// Bounded TRNG `BUFREADY` poll iterations (~30 ms ceiling at 350 MHz).
+const MAX_TRNG_POLL_ITERS: u32 = 1_000_000;
+
+/// Maximum scalar rejection-sampling draws for P-384 (probability of failure < 2^-10000).
+const MAX_SCALAR_DRAWS: usize = 64;
+
+/// Hardened Baochip-1x crypto backend delegating to `hwca_core::RealCrypto` with
+/// interrupt masking and stack scrubbing around CA private-key signing.
+#[derive(Clone, Copy, Default)]
+pub struct Bao1xCrypto;
+
+#[inline(never)]
+#[allow(unsafe_code)]
+fn scrub_stack_2k() {
+    // SAFETY: volatile-writes zero to a local stack array so compiler dead-store elimination
+    // cannot elide clearing residual scalar/nonce bytes from the recent CA signing stack frame.
+    let mut pad = [0u8; 2048];
+    let ptr = pad.as_mut_ptr();
+    for i in 0..pad.len() {
+        unsafe {
+            ptr.add(i).write_volatile(0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+impl CryptoBackend for Bao1xCrypto {
+    fn sha256(&self, chunks: &[&[u8]]) -> [u8; 32] {
+        RealCrypto.sha256(chunks)
+    }
+
+    fn sha384(&self, chunks: &[&[u8]]) -> [u8; 48] {
+        RealCrypto.sha384(chunks)
+    }
+
+    fn validate_p384_pubkey(&self, pubkey_sec1: &[u8; P384_PUBKEY_LEN]) -> bool {
+        RealCrypto.validate_p384_pubkey(pubkey_sec1)
+    }
+
+    fn validate_ed25519_pubkey(&self, pubkey: &[u8; 32]) -> bool {
+        RealCrypto.validate_ed25519_pubkey(pubkey)
+    }
+
+    fn verify_p384_es384(
+        &self,
+        pubkey_sec1: &[u8; P384_PUBKEY_LEN],
+        message_chunks: &[&[u8]],
+        sig_rs: &[u8; P384_SIG_LEN],
+    ) -> bool {
+        RealCrypto.verify_p384_es384(pubkey_sec1, message_chunks, sig_rs)
+    }
+
+    fn sign_p384_ca(
+        &self,
+        ca_secret: &[u8; P384_SECRET_LEN],
+        cached_ca_pub: &[u8; P384_PUBKEY_LEN],
+        message: &[u8],
+        hedg_ad: &[u8; 48],
+    ) -> Result<[u8; P384_SIG_LEN], HwcaError> {
+        let res = critical_section::with(|_cs| {
+            RealCrypto.sign_p384_ca(ca_secret, cached_ca_pub, message, hedg_ad)
+        });
+        scrub_stack_2k();
+        res
+    }
+
+    fn p384_ca_pubkey(
+        &self,
+        ca_secret: &[u8; P384_SECRET_LEN],
+    ) -> Result<[u8; P384_PUBKEY_LEN], HwcaError> {
+        let res = critical_section::with(|_cs| RealCrypto.p384_ca_pubkey(ca_secret));
+        scrub_stack_2k();
+        res
+    }
+}
+
+/// Baochip-1x internal RRAM driver for Cold A/B banks and the 16-slot Hot Circular Ring.
+pub struct Bao1xRramStorage {
+    rram: Reram,
+}
+
+impl Bao1xRramStorage {
+    pub fn new() -> Self {
+        Self { rram: Reram::new() }
+    }
+
+    #[inline]
+    fn cold_offset(bank: SlotBank) -> usize {
+        match bank {
+            SlotBank::A => RRAM_COLD_A_OFFSET,
+            SlotBank::B => RRAM_COLD_B_OFFSET,
+        }
+    }
+
+    #[inline]
+    fn hot_offset(idx: usize) -> Result<usize, HwcaError> {
+        if idx >= HOT_RING_SLOTS {
+            return Err(HwcaError::InvalidSlot);
+        }
+        Ok(RRAM_HOT_RING_OFFSET + idx * HOT_SLOT_SIZE)
+    }
+
+    #[allow(unsafe_code)]
+    fn read_rram_volatile(offset: usize, out: &mut [u8]) -> Result<(), HwcaError> {
+        let end = offset
+            .checked_add(out.len())
+            .ok_or(HwcaError::StorageIoError)?;
+        if offset < RRAM_COLD_A_OFFSET || end > RRAM_HOT_RING_OFFSET + HOT_RING_SLOTS * HOT_SLOT_SIZE
+        {
+            return Err(HwcaError::StorageIoError);
+        }
+        bao1x_hal::cache_flush();
+        let base = (utralib::HW_RERAM_MEM + offset) as *const u8;
+        // SAFETY: `offset..end` is strictly within the dedicated `hwca` RRAM partition
+        // (`0x603B_E000..0x603C_0400`) inside Baochip-1x mapped RRAM.
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = unsafe { base.add(i).read_volatile() };
+        }
+        Ok(())
+    }
+
+    fn write_rram_verified(&mut self, offset: usize, data: &[u8]) -> Result<(), HwcaError> {
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(HwcaError::StorageIoError)?;
+        if (offset & 0x1F) != 0
+            || (data.len() & 0x1F) != 0
+            || offset < RRAM_COLD_A_OFFSET
+            || end > RRAM_HOT_RING_OFFSET + HOT_RING_SLOTS * HOT_SLOT_SIZE
+        {
+            return Err(HwcaError::StorageIoError);
+        }
+
+        // Mask interrupts while `SFR_RRCCR` switches into `RRC_CR_WRITE_CMD` mode during XIP.
+        let write_ok = critical_section::with(|_cs| self.rram.write_slice(offset, data).is_ok());
+        if !write_ok {
+            return Err(HwcaError::StorageIoError);
+        }
+
+        // Cache-flushed volatile read-back verify to catch write-disturb or power droop.
+        let mut verify = [0u8; 64];
+        for (chunk_idx, expected) in data.chunks(verify.len()).enumerate() {
+            let chunk_off = offset + chunk_idx * verify.len();
+            Self::read_rram_volatile(chunk_off, &mut verify[..expected.len()])?;
+            if verify[..expected.len()] != *expected {
+                verify.fill(0);
+                return Err(HwcaError::StorageIoError);
+            }
+        }
+        verify.fill(0);
+        Ok(())
+    }
+}
+
+impl StorageBackend for Bao1xRramStorage {
+    fn read_cold(&self, bank: SlotBank, out: &mut [u8; COLD_SLOT_SIZE]) -> Result<(), HwcaError> {
+        Self::read_rram_volatile(Self::cold_offset(bank), out)
+    }
+
+    fn write_cold(&mut self, bank: SlotBank, data: &[u8; COLD_SLOT_SIZE]) -> Result<(), HwcaError> {
+        self.write_rram_verified(Self::cold_offset(bank), data)
+    }
+
+    fn read_hot(&self, idx: usize, out: &mut [u8; HOT_SLOT_SIZE]) -> Result<(), HwcaError> {
+        let off = Self::hot_offset(idx)?;
+        Self::read_rram_volatile(off, out)
+    }
+
+    fn write_hot(&mut self, idx: usize, data: &[u8; HOT_SLOT_SIZE]) -> Result<(), HwcaError> {
+        let off = Self::hot_offset(idx)?;
+        self.write_rram_verified(off, data)
+    }
+}
+
+/// Direct health-tested Baochip-1x RO-TRNG driver with NIST SP 800-90B continuous checks,
+/// bounded polling, proper `SFR_BUF` guardband reads, and chip `UUID` conditioning.
+struct Bao1xTrng {
+    csr: CSR<u32>,
+    chip_uuid: [u8; 32],
+    counter: u64,
+    last_word: u32,
+    healthy: bool,
+}
+
+impl Bao1xTrng {
+    fn new() -> Self {
+        let mut csr = CSR::new(utra::trng::HW_TRNG_BASE as *mut u32);
+        csr.wo(
+            utra::trng::SFR_CRSRC,
+            (EntropySource::LOW_FREQ_EN
+                | EntropySource::HIGH_FREQ_EN
+                | EntropySource::LOW_FREQ_SRC_MASK)
+                .bits(),
+        );
+        csr.wo(
+            utra::trng::SFR_CRANA,
+            (Analog::ENABLE_MASK | Analog::VALID_MASK).bits(),
+        );
+        csr.wo(utra::trng::SFR_PP, Config::PARITY_FILTER_EN.bits());
+        csr.wo(utra::trng::SFR_OPT, 0x1_0000); // TrngB raw mode
+        csr.wo(utra::trng::SFR_CHAIN_RNGCHAINEN0, 0xFFFF_FFFF);
+        csr.wo(utra::trng::SFR_CHAIN_RNGCHAINEN1, 0xFFFF_FFFF);
+        csr.wo(utra::trng::SFR_CHAIN_RNGCHAINEN2, 0xFFFF_FFFF);
+        csr.wo(utra::trng::SFR_CHAIN_RNGCHAINEN3, 0xFFFF_FFFF);
+        csr.wo(utra::trng::SFR_AR_GEN, 0x5A); // START_CODE
+
+        // Allow ring oscillators to warm up before sampling.
+        crate::platform::delay(50);
+
+        let mut chip_uuid = [0u8; 32];
+        let slot_mgr = SlotManager::new();
+        if let Ok(raw_uuid) = slot_mgr.read(&UUID) {
+            let n = raw_uuid.len().min(32);
+            chip_uuid[..n].copy_from_slice(&raw_uuid[..n]);
+        }
+
+        let mut this = Self {
+            csr,
+            chip_uuid,
+            counter: 0,
+            last_word: 0,
+            healthy: true,
+        };
+
+        // Discard 32 initial warmup words and run startup health test (uniqueness + bit balance).
+        let mut warmup_ok = true;
+        for _ in 0..32 {
+            if this.read_raw_word().is_err() {
+                warmup_ok = false;
+                break;
+            }
+        }
+        if warmup_ok {
+            let mut probe = [0u32; 8];
+            let mut ones = 0u32;
+            for slot in probe.iter_mut() {
+                match this.read_raw_word() {
+                    Ok(w) => {
+                        ones += w.count_ones();
+                        *slot = w;
+                    }
+                    Err(_) => {
+                        warmup_ok = false;
+                        break;
+                    }
+                }
+            }
+            // Reject stuck/duplicate startup outputs or extreme bias (< 48 or > 208 ones in 256 bits).
+            if warmup_ok {
+                if !(48..=208).contains(&ones) {
+                    warmup_ok = false;
+                }
+                for i in 0..probe.len() {
+                    for j in (i + 1)..probe.len() {
+                        if probe[i] == probe[j] {
+                            warmup_ok = false;
+                        }
+                    }
+                }
+            }
+        }
+        this.healthy = warmup_ok;
+        this
+    }
+
+    fn read_raw_word(&mut self) -> Result<u32, HwcaError> {
+        let mut iters = 0u32;
+        while (self.csr.r(utra::trng::SFR_SR) & Status::BUFREADY.bits()) == 0 {
+            iters += 1;
+            if iters >= MAX_TRNG_POLL_ITERS {
+                self.healthy = false;
+                return Err(HwcaError::CaSignFailed);
+            }
+            core::hint::spin_loop();
+        }
+        let word = self.csr.r(utra::trng::SFR_BUF);
+        // Advance guardband by discarding 2 fresh SFR_BUF words (fixes upstream SFR_SR bug).
+        for _ in 0..2 {
+            let mut g = 0u32;
+            while (self.csr.r(utra::trng::SFR_SR) & Status::BUFREADY.bits()) == 0 {
+                g += 1;
+                if g >= MAX_TRNG_POLL_ITERS {
+                    self.healthy = false;
+                    return Err(HwcaError::CaSignFailed);
+                }
+                core::hint::spin_loop();
+            }
+            let _ = self.csr.r(utra::trng::SFR_BUF);
+        }
+        Ok(word)
+    }
+
+    /// Condition 1024 health-tested raw RO-TRNG bits + chip UUID + monotonic counter through SHA-384.
+    fn fill_48(&mut self) -> Result<Zeroizing<[u8; 48]>, HwcaError> {
+        if !self.healthy {
+            return Err(HwcaError::CaSignFailed);
+        }
+        self.counter = self.counter.wrapping_add(1);
+        let mut h = Sha384::new();
+        h.update(b"hwca-dabao-trng-v2");
+        h.update(self.chip_uuid);
+        h.update(self.counter.to_le_bytes());
+
+        let mut ones = 0u32;
+        let mut repeats = 0u32;
+        let mut stuck = 0u32;
+        for _ in 0..32 {
+            let w = self.read_raw_word()?;
+            if w == 0 || w == u32::MAX {
+                stuck += 1;
+            }
+            if w == self.last_word {
+                repeats += 1;
+            }
+            self.last_word = w;
+            ones += w.count_ones();
+            h.update(w.to_le_bytes());
+        }
+        // Continuous NIST SP 800-90B style RCT + adaptive proportion sanity bounds on 1024 raw bits.
+        if repeats >= 3 || stuck >= 3 || !(256..=768).contains(&ones) {
+            self.healthy = false;
+            return Err(HwcaError::CaSignFailed);
+        }
+
+        let digest = h.finalize();
+        let mut out = Zeroizing::new([0u8; 48]);
+        out.copy_from_slice(&digest);
+        Ok(out)
+    }
+
+    fn fill_32(&mut self) -> Result<Zeroizing<[u8; 32]>, HwcaError> {
+        let full = self.fill_48()?;
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&full[..32]);
+        Ok(out)
+    }
+
+    fn fill_8(&mut self) -> Result<Zeroizing<[u8; 8]>, HwcaError> {
+        let full = self.fill_48()?;
+        let mut out = Zeroizing::new([0u8; 8]);
+        out.copy_from_slice(&full[..8]);
+        Ok(out)
+    }
+
+    fn gen_p384_scalar(&mut self) -> Result<Zeroizing<[u8; P384_SECRET_LEN]>, HwcaError> {
+        for _ in 0..MAX_SCALAR_DRAWS {
+            let candidate = self.fill_48()?;
+            if Bao1xCrypto.p384_ca_pubkey(&candidate).is_ok() {
+                return Ok(candidate);
+            }
+        }
+        Err(HwcaError::CaSignFailed)
+    }
+}
+
+/// Hardware 1 Hz monotonic uptime counter backed by Baochip-1x PL031 RTC (`0x4006_1000`).
+struct Pl031Uptime {
+    last_raw: u32,
+    accum: u64,
+}
+
+impl Pl031Uptime {
+    fn new() -> Self {
+        let mut csr = CSR::new(rtc::HW_RTC_BASE as *mut u32);
+        csr.wo(rtc::LR, 0);
+        csr.wfo(rtc::CR_EN, 1);
+        let raw = csr.r(rtc::DR);
+        Self {
+            last_raw: raw,
+            accum: 0,
+        }
+    }
+
+    fn uptime_secs(&mut self) -> u64 {
+        let csr = CSR::new(rtc::HW_RTC_BASE as *mut u32);
+        let raw = csr.r(rtc::DR);
+        let delta = raw.wrapping_sub(self.last_raw) as u64;
+        self.last_raw = raw;
+        self.accum = self.accum.saturating_add(delta);
+        self.accum
+    }
+}
+
+#[allow(unsafe_code)]
+fn wipe_ram_and_hw_reset() -> ! {
+    // SAFETY: masks all interrupts, volatile-zeroes HW crypto MMIO buffers and baremetal
+    // heap/data SRAM below the active stack, then triggers Baochip-1x hardware reset.
+    unsafe {
+        riscv::register::mstatus::clear_mie();
+        for &(base, len) in &[
+            (utralib::HW_SEG_MSG_MEM, utralib::HW_SEG_MSG_MEM_LEN),
+            (utralib::HW_SEG_HOUT_MEM, utralib::HW_SEG_HOUT_MEM_LEN),
+            (crate::platform::HEAP_START, crate::platform::HEAP_LEN),
+        ] {
+            let p = base as *mut u32;
+            for i in 0..(len / 4) {
+                p.add(i).write_volatile(0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let mut csr = CSR::new(utra::sysctrl::HW_SYSCTRL_BASE as *mut u32);
+        csr.wo(utra::sysctrl::SFR_RCURST0, 0x0000_55aa);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub struct DabaoHwca {
+    trng: Bao1xTrng,
+    uptime: Pl031Uptime,
+    iox: Iox,
+    core: Option<HwcaCore<Bao1xCrypto, Bao1xRramStorage>>,
+    storage_corrupt: bool,
+    bootwait_enabled: bool,
+}
+
+impl DabaoHwca {
+    pub fn new() -> Self {
+        let trng = Bao1xTrng::new();
+        let uptime = Pl031Uptime::new();
+        let iox = Iox::new(utra::iox::HW_IOX_BASE as *mut u32);
+
+        Self::configure_prod_lock_pin(&iox);
+        // Allow >=10 ms RC pull-up/pull-down settle time after pin configuration.
+        crate::platform::delay(10);
+
+        let bootwait_enabled = Self::query_bootwait_enabled();
+
+        let (core, storage_corrupt) = match HwcaCore::load(Bao1xCrypto, Bao1xRramStorage::new()) {
+            Ok(c) => (Some(c), false),
+            Err(HwcaError::StorageCorrupt) => (None, true),
+            Err(_) => (None, true),
+        };
+
+        Self {
+            trng,
+            uptime,
+            iox,
+            core,
+            storage_corrupt,
+            bootwait_enabled,
+        }
+    }
+
+    fn query_bootwait_enabled() -> bool {
+        let owc = OneWayCounter::new();
+        match owc.get_decoded::<BootWaitCoding>() {
+            Ok(BootWaitCoding::Disable) => false,
+            _ => true, // Fail-closed: Enable or read error treated as unsafe bootwait!
+        }
+    }
+
+    fn configure_prod_lock_pin(iox: &Iox) {
+        // Explicitly disconnect PB1 from BIO mux (`SFR_PIOSEL` bit 1) before GPIO setup.
+        iox.unset_bio_bit_from_port_and_pin(PROD_LOCK_PORT, PROD_LOCK_PIN);
+
+        #[cfg(not(feature = "carrier-v16"))]
+        let pull_up = IoxEnable::Enable;
+        #[cfg(feature = "carrier-v16")]
+        let pull_up = IoxEnable::Disable;
+
+        iox.setup_pin(
+            PROD_LOCK_PORT,
+            PROD_LOCK_PIN,
+            Some(IoxDir::Input),
+            Some(IoxFunction::Gpio),
+            Some(IoxEnable::Enable), // Schmitt trigger
+            Some(pull_up),
+            None,
+            None,
+        );
+    }
+
+    #[inline]
+    fn pin_is_armed(val: IoxValue) -> bool {
+        #[cfg(not(feature = "carrier-v16"))]
+        {
+            val == IoxValue::Low
+        }
+        #[cfg(feature = "carrier-v16")]
+        {
+            val == IoxValue::High
+        }
+    }
+
+    /// Fail-closed debounced read of physical `PROD_LOCK` (`PB1`).
+    /// Re-asserts pin configuration, samples 16 times across ~32 ms with TRNG jitter, and
+    /// performs an independent post-check. Returns `Arm` ONLY if every check agrees.
+    fn read_prod_lock(&mut self) -> ProdLock {
+        Self::configure_prod_lock_pin(&self.iox);
+        let mut armed_count = 0u32;
+        for _ in 0..16 {
+            if Self::pin_is_armed(self.iox.get_gpio_pin(PROD_LOCK_PORT, PROD_LOCK_PIN)) {
+                armed_count += 1;
+            }
+            crate::platform::delay(2);
+            // Random jitter defends against deterministic EMFI/clock-glitch timing.
+            let jitter = self.trng.read_raw_word().unwrap_or(0x17) & 0x3F;
+            for _ in 0..(16 + jitter) {
+                core::hint::spin_loop();
+            }
+        }
+        let post_ok = Self::pin_is_armed(self.iox.get_gpio_pin(PROD_LOCK_PORT, PROD_LOCK_PIN));
+        if armed_count == 16 && post_ok {
+            ProdLock::Arm
+        } else {
+            ProdLock::Lock
+        }
+    }
+
+    fn hex_string(bytes: &[u8]) -> String {
+        let mut buf = alloc::vec![0u8; bytes.len() * 2];
+        let n = encode_hex(bytes, &mut buf).unwrap_or(0);
+        String::from_utf8(buf[..n].to_vec()).unwrap_or_default()
+    }
+
+    fn openssh_p384_pubkey_line(ca_pub: &[u8; P384_PUBKEY_LEN]) -> String {
+        let mut blob = [0u8; 160];
+        let n = encode_p384_pubkey_blob(ca_pub, &mut blob).unwrap_or(0);
+        let b64 = general_purpose::STANDARD.encode(&blob[..n]);
+        alloc::format!("ecdsa-sha2-nistp384 {} hwca-ssh-ca-p384", b64)
+    }
+
+    /// Enforce that production signing is refused when `BootWaitCoding::Enable` unless
+    /// `PROD_LOCK` is physically armed (allows bench bring-up, blocks locked USB-host attack).
+    fn check_signing_posture(&mut self) -> Result<ProdLock, &'static str> {
+        let lock = self.read_prod_lock();
+        self.bootwait_enabled = Self::query_bootwait_enabled();
+        if self.bootwait_enabled && lock != ProdLock::Arm {
+            return Err("BootWaitEnabled");
+        }
+        Ok(lock)
+    }
+
+    pub fn handle_line(&mut self, line: &str) -> bool {
+        let mut it = line.split_ascii_whitespace();
+        let Some(cmd) = it.next() else {
+            return true;
+        };
+        if !cmd.starts_with("hwca-") {
+            return false;
+        }
+
+        // Collect up to 10 fixed token slices on the stack (zero heap Vec<String> churn!).
+        let mut args: [&str; 10] = [""; 10];
+        let mut argc = 0usize;
+        let mut too_many = false;
+        for tok in it {
+            if argc < args.len() {
+                args[argc] = tok;
+                argc += 1;
+            } else {
+                too_many = true;
+                break;
+            }
+        }
+
+        match cmd {
+            "hwca-info" => {
+                let lock = self.read_prod_lock();
+                self.bootwait_enabled = Self::query_bootwait_enabled();
+                let up = self.uptime.uptime_secs();
+                crate::println!(
+                    "HWCA_VERSION hwca-dabao/0.2.0 (kani-verified 18/18, P-384/SHA-384, Protocol-v2, Cold-A/B+Hot-Ring)"
+                );
+                #[cfg(not(feature = "carrier-v16"))]
+                crate::println!(
+                    "PROD_LOCK {}",
+                    match lock {
+                        ProdLock::Lock => "LOCK (bare-jumper: PB1=HIGH, jumper open)",
+                        ProdLock::Arm => "ARM (bare-jumper: PB1=LOW, Pin 28-29 jumpered)",
+                    }
+                );
+                #[cfg(feature = "carrier-v16")]
+                crate::println!(
+                    "PROD_LOCK {}",
+                    match lock {
+                        ProdLock::Lock => "LOCK (carrier-v16: PB1=LOW, SW1 locked)",
+                        ProdLock::Arm => "ARM (carrier-v16: PB1=HIGH, SW1 armed)",
+                    }
+                );
+                if self.bootwait_enabled {
+                    crate::println!(
+                        "BOOTWAIT ENABLED (WARNING: run 'bootwait disable' in boot1 before production; locked signing refused)"
+                    );
+                } else {
+                    crate::println!("BOOTWAIT DISABLED (production secure boot)");
+                }
+                crate::println!("TRNG_HEALTH {}", if self.trng.healthy { "OK" } else { "FAULT" });
+                crate::println!("UPTIME_SECS {}", up);
+
+                if self.storage_corrupt {
+                    crate::println!(
+                        "STATE CORRUPT (arm PROD_LOCK and run 'hwca-wipe CONFIRM' to recover)"
+                    );
+                    return true;
+                }
+                let Some(core) = self.core.as_ref() else {
+                    crate::println!("STATE UNINITIALIZED");
+                    return true;
+                };
+                let st = core.status();
+                if !st.initialized {
+                    crate::println!(
+                        "STATE UNINITIALIZED (arm PROD_LOCK and run 'hwca-init')"
+                    );
+                    return true;
+                }
+                let bank_s = match st.cold_bank {
+                    Some(SlotBank::A) => "A",
+                    Some(SlotBank::B) => "B",
+                    None => "NONE",
+                };
+                crate::println!(
+                    "STATE INITIALIZED cold_bank={} cold_gen={} hot_gen={} boot_epoch={}",
+                    bank_s,
+                    st.cold_generation,
+                    st.hot_generation,
+                    st.boot_epoch
+                );
+                crate::println!("CA_ALG ecdsa-sha2-nistp384 / ecdsa-with-SHA384");
+                crate::println!("FIDO2_ALG ES384 (P-384 / SHA-384, COSE -35)");
+                if let Some(ssh_pub) = st.ssh_ca_pub {
+                    crate::println!("SSH_CA_PUB_HEX {}", Self::hex_string(&ssh_pub));
+                    crate::println!("SSH_CA_PUB_SSH {}", Self::openssh_p384_pubkey_line(&ssh_pub));
+                }
+                if let Some(tls_pub) = st.tls_ca_pub {
+                    crate::println!("TLS_CA_PUB_HEX {}", Self::hex_string(&tls_pub));
+                }
+                if let Ok(rp) = core.rp_id() {
+                    crate::println!("RP_ID {}", core::str::from_utf8(rp).unwrap_or("?"));
+                }
+                if let Ok(rph) = core.rp_id_hash() {
+                    crate::println!("RP_ID_HASH {}", Self::hex_string(&rph));
+                }
+                if let Ok(suf) = core.tls_suffix() {
+                    crate::println!("TLS_SUFFIX {}", core::str::from_utf8(suf).unwrap_or("?"));
+                }
+                if let Ok(cn) = core.tls_issuer_cn() {
+                    crate::println!("TLS_ISSUER_CN {}", core::str::from_utf8(cn).unwrap_or("?"));
+                }
+                crate::println!("SSH_SERIAL {}", st.ssh_cert_serial);
+                crate::println!("TLS_SESSION_SERIAL {}", st.tls_session_serial);
+                crate::println!("PINNED_KEYS {}", st.pinned_key_count);
+                true
+            }
+            "hwca-wipe" => {
+                if too_many || argc != 1 || args[0] != "CONFIRM" {
+                    crate::println!("ERR usage: hwca-wipe CONFIRM (requires PROD_LOCK armed)");
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                if lock != ProdLock::Arm {
+                    crate::println!("ERR {:?}", HwcaError::ProdLocked);
+                    return true;
+                }
+                if let Some(core) = self.core.as_mut() {
+                    match core.factory_wipe(lock) {
+                        Ok(()) => {
+                            self.storage_corrupt = false;
+                            crate::println!("OK WIPED");
+                        }
+                        Err(e) => crate::println!("ERR {:?}", e),
+                    }
+                } else {
+                    // Storage was corrupt on boot: erase directly via hwca_core::storage::wipe_all
+                    // and reload a clean uninitialized core!
+                    let mut st = Bao1xRramStorage::new();
+                    match hwca_core::storage::wipe_all(&mut st) {
+                        Ok(()) => match HwcaCore::load(Bao1xCrypto, st) {
+                            Ok(fresh) => {
+                                self.core = Some(fresh);
+                                self.storage_corrupt = false;
+                                crate::println!("OK WIPED");
+                            }
+                            Err(e) => crate::println!("ERR {:?}", e),
+                        },
+                        Err(e) => crate::println!("ERR {:?}", e),
+                    }
+                }
+                true
+            }
+            "hwca-reset" => {
+                if too_many || argc != 0 {
+                    crate::println!("ERR usage: hwca-reset (requires PROD_LOCK armed)");
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                if lock != ProdLock::Arm {
+                    crate::println!("ERR {:?}", HwcaError::ProdLocked);
+                    return true;
+                }
+                crate::println!("OK RESETTING");
+                crate::platform::delay(50);
+                wipe_ram_and_hw_reset();
+            }
+            "hwca-init" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                if lock != ProdLock::Arm {
+                    crate::println!("ERR {:?}", HwcaError::ProdLocked);
+                    return true;
+                }
+                let rp_id = if argc >= 1 {
+                    args[0].as_bytes()
+                } else {
+                    DEFAULT_RP_ID
+                };
+                let tls_suffix = if argc >= 2 {
+                    args[1].as_bytes()
+                } else {
+                    DEFAULT_TLS_SUFFIX
+                };
+                // Preserve exact trailing TLS Issuer CN substring (spaces allowed, no Vec needed).
+                let tls_cn_bytes: &[u8] = if argc >= 3 {
+                    Self::tail_after_tokens(line, 3).unwrap_or(DEFAULT_TLS_ISSUER_CN)
+                } else {
+                    DEFAULT_TLS_ISSUER_CN
+                };
+                let Ok(mut ssh_sk) = self.trng.gen_p384_scalar() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Ok(mut tls_sk) = self.trng.gen_p384_scalar() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.init_provision(
+                    lock,
+                    &mut ssh_sk,
+                    &mut tls_sk,
+                    rp_id,
+                    tls_suffix,
+                    tls_cn_bytes,
+                ) {
+                    Ok(()) => crate::println!("OK INITIALIZED cold_bank=A cold_gen=1"),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-config" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if argc < 3 {
+                    crate::println!(
+                        "ERR usage: hwca-config <rp_id> <tls_suffix> <tls_issuer_cn...>"
+                    );
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                let Some(cn_bytes) = Self::tail_after_tokens(line, 3) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.update_policy_config(
+                    lock,
+                    args[0].as_bytes(),
+                    args[1].as_bytes(),
+                    cn_bytes,
+                ) {
+                    Ok(()) => crate::println!(
+                        "OK CONFIG_UPDATED cold_gen={}",
+                        core.status().cold_generation
+                    ),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-set-ski" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 1 {
+                    crate::println!("ERR usage: hwca-set-ski <ski_hex_40|none>");
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                let ski = if args[0] == "none" {
+                    None
+                } else {
+                    let mut buf = [0u8; 20];
+                    if let Err(e) = decode_hex_exact(args[0].as_bytes(), &mut buf) {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                    Some(buf)
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.set_tls_ca_ski(lock, ski) {
+                    Ok(()) => {
+                        crate::println!("OK SKI_UPDATED cold_gen={}", core.status().cold_generation)
+                    }
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-enroll" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || (argc != 3 && argc != 4) {
+                    crate::println!(
+                        "ERR usage: hwca-enroll <slot> <p384_sec1_hex_194> <init_sign_count> [allow_zero_sc 0|1]"
+                    );
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                let slot = match parse_usize_dec(args[0].as_bytes()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let mut pk = [0u8; P384_PUBKEY_LEN];
+                if let Err(e) = decode_hex_exact(args[1].as_bytes(), &mut pk) {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+                let sc = match parse_u32_dec(args[2].as_bytes()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let allow_zero = if argc == 4 {
+                    match args[3] {
+                        "0" => false,
+                        "1" => true,
+                        _ => {
+                            crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                            return true;
+                        }
+                    }
+                } else {
+                    false
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.enroll_yubikey(lock, slot, pk, sc, allow_zero) {
+                    Ok(()) => crate::println!(
+                        "OK ENROLLED slot={} init_sign_count={} cold_gen={}",
+                        slot,
+                        sc,
+                        core.status().cold_generation
+                    ),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-revoke" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 1 {
+                    crate::println!("ERR usage: hwca-revoke <slot>");
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                let slot = match parse_usize_dec(args[0].as_bytes()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.revoke_yubikey(lock, slot) {
+                    Ok(()) => crate::println!(
+                        "OK REVOKED slot={} cold_gen={}",
+                        slot,
+                        core.status().cold_generation
+                    ),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-nonce" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 0 {
+                    crate::println!("ERR usage: hwca-nonce");
+                    return true;
+                }
+                if let Err(msg) = self.check_signing_posture() {
+                    crate::println!("ERR {}", msg);
+                    return true;
+                }
+                let Ok(nonce) = self.trng.fill_32() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let up = self.uptime.uptime_secs();
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.issue_ssh_nonce(*nonce, up) {
+                    Ok((id, n)) => crate::println!("OK NONCE {} {}", id, Self::hex_string(&n)),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-sign" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 8 {
+                    crate::println!(
+                        "ERR usage: hwca-sign <nonce_id> <user_ed25519_hex_64> <principal> <valid_after> <valid_before> <slot> <auth_data_hex_74> <p384_sig_rs_hex_192>"
+                    );
+                    return true;
+                }
+                if let Err(msg) = self.check_signing_posture() {
+                    crate::println!("ERR {}", msg);
+                    return true;
+                }
+                let Ok(nonce_id) = parse_u32_dec(args[0].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let mut user_pub = [0u8; 32];
+                if let Err(e) = decode_hex_exact(args[1].as_bytes(), &mut user_pub) {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+                let Some(principal) = SshPrincipal::from_bytes(args[2].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::UnknownPrincipal);
+                    return true;
+                };
+                let Ok(va) = parse_u64_dec(args[3].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(vb) = parse_u64_dec(args[4].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(slot) = parse_usize_dec(args[5].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let mut auth_buf = [0u8; 64];
+                let auth_len = match decode_hex_var(args[6].as_bytes(), &mut auth_buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        crate::println!("ERR {:?}", e);
+                        return true;
+                    }
+                };
+                let mut sig_rs = [0u8; P384_SIG_LEN];
+                if let Err(e) = decode_hex_exact(args[7].as_bytes(), &mut sig_rs) {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+                let Ok(cert_nonce) = self.trng.fill_32() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Ok(hedg_ad) = self.trng.fill_48() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let up = self.uptime.uptime_secs();
+                let req = SshCertRequest {
+                    user_ed25519_pub: user_pub,
+                    principal,
+                    valid_after: va,
+                    valid_before: vb,
+                };
+                let mut cert_buf = [0u8; 1024];
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.verify_and_sign_ssh(
+                    nonce_id,
+                    req,
+                    slot,
+                    &auth_buf[..auth_len],
+                    &sig_rs,
+                    *cert_nonce,
+                    &hedg_ad,
+                    up,
+                    None,
+                    &mut cert_buf,
+                ) {
+                    Ok((cert_len, serial)) => {
+                        let b64 = general_purpose::STANDARD.encode(&cert_buf[..cert_len]);
+                        crate::println!(
+                            "OK CERT_SSH {} ssh-ed25519-cert-v01@openssh.com {} hwca#{}",
+                            serial,
+                            b64,
+                            serial
+                        );
+                    }
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-tls-csr" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 0 {
+                    crate::println!("ERR usage: hwca-tls-csr (requires PROD_LOCK armed)");
+                    return true;
+                }
+                let lock = self.read_prod_lock();
+                if lock != ProdLock::Arm {
+                    crate::println!("ERR {:?}", HwcaError::ProdLocked);
+                    return true;
+                }
+                let Ok(hedg_ad) = self.trng.fill_48() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Some(core) = self.core.as_ref() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                let mut csr_buf = [0u8; 768];
+                match core.generate_tls_ca_csr(lock, &hedg_ad, &mut csr_buf) {
+                    Ok(n) => {
+                        let b64 = general_purpose::STANDARD.encode(&csr_buf[..n]);
+                        crate::println!("OK TLS_CSR_B64 {}", b64);
+                    }
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-tls-sign" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 5 {
+                    crate::println!(
+                        "ERR usage: hwca-tls-sign <san> <not_before> <not_after> <p384|ed25519> <leaf_pub_hex>"
+                    );
+                    return true;
+                }
+                let lock = match self.check_signing_posture() {
+                    Ok(l) => l,
+                    Err(msg) => {
+                        crate::println!("ERR {}", msg);
+                        return true;
+                    }
+                };
+                let up = self.uptime.uptime_secs();
+                if lock != ProdLock::Arm && up < COLD_BOOT_TLS_COOLDOWN_SECS {
+                    crate::println!("ERR {:?}", HwcaError::RateLimited);
+                    return true;
+                }
+                let Ok(nb) = parse_u64_dec(args[1].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(na) = parse_u64_dec(args[2].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(serial_rand) = self.trng.fill_8() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Ok(hedg_ad) = self.trng.fill_48() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                let mut cert_buf = [0u8; 1536];
+                let res = match args[3] {
+                    "p384" => {
+                        let mut pk = [0u8; P384_PUBKEY_LEN];
+                        if let Err(e) = decode_hex_exact(args[4].as_bytes(), &mut pk) {
+                            crate::println!("ERR {:?}", e);
+                            return true;
+                        }
+                        core.sign_tls_leaf(
+                            args[0].as_bytes(),
+                            nb,
+                            na,
+                            LeafPublicKey::P384(&pk),
+                            *serial_rand,
+                            &hedg_ad,
+                            None,
+                            up,
+                            &mut cert_buf,
+                        )
+                    }
+                    "ed25519" => {
+                        let mut pk = [0u8; 32];
+                        if let Err(e) = decode_hex_exact(args[4].as_bytes(), &mut pk) {
+                            crate::println!("ERR {:?}", e);
+                            return true;
+                        }
+                        core.sign_tls_leaf(
+                            args[0].as_bytes(),
+                            nb,
+                            na,
+                            LeafPublicKey::Ed25519(&pk),
+                            *serial_rand,
+                            &hedg_ad,
+                            None,
+                            up,
+                            &mut cert_buf,
+                        )
+                    }
+                    _ => {
+                        crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                        return true;
+                    }
+                };
+                match res {
+                    Ok((len, serial)) => {
+                        let b64 = general_purpose::STANDARD.encode(&cert_buf[..len]);
+                        crate::println!("OK CERT_TLS {} {}", serial, b64);
+                    }
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-tls-check" => {
+                if self.storage_corrupt {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                }
+                if too_many || argc != 4 {
+                    crate::println!(
+                        "ERR usage: hwca-tls-check <is_ca 0|1> <san> <not_before> <not_after>"
+                    );
+                    return true;
+                }
+                let is_ca = match args[0] {
+                    "0" => false,
+                    "1" => true,
+                    _ => {
+                        crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                        return true;
+                    }
+                };
+                let Ok(nb) = parse_u64_dec(args[2].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(na) = parse_u64_dec(args[3].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Some(core) = self.core.as_ref() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                let Ok(suffix) = core.tls_suffix() else {
+                    crate::println!("ERR {:?}", HwcaError::NotInitialized);
+                    return true;
+                };
+                match check_tls_leaf_policy(is_ca, args[1].as_bytes(), suffix, nb, na) {
+                    Ok(()) => crate::println!("OK TLS_POLICY_ALLOWED {}", args[1]),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Return the trimmed tail of `line` starting at the `skip`-th whitespace-separated token
+    /// (0-indexed: `skip == 3` returns everything from token 3 onward, preserving interior spaces).
+    fn tail_after_tokens(line: &str, skip: usize) -> Option<&[u8]> {
+        let b = line.as_bytes();
+        let mut i = 0usize;
+        let mut tok = 0usize;
+        while i < b.len() {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= b.len() {
+                return None;
+            }
+            if tok == skip {
+                let mut end = b.len();
+                while end > i && b[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                return Some(&b[i..end]);
+            }
+            while i < b.len() && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            tok += 1;
+        }
+        None
+    }
+}

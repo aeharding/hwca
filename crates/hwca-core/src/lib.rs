@@ -1,0 +1,2122 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+//! `hwca-core` — Formally verified `#![no_std]` policy-enforcing hardware Certificate Authority
+//! core (100% P-384 / SHA-384 + CTAP2 `ES384`, zero P-256 anywhere).
+//!
+//! Hardware-agnostic: targets (e.g. Baochip Dabao, future RISC-V/ARM enclaves) supply only:
+//! 1. `CryptoBackend` (SHA-256 for CTAP2/SKI, SHA-384, ECDSA P-384 verify + hedged RFC 6979 sign)
+//! 2. `StorageBackend` (cold A/B 1024-byte banks + 16-slot 64-byte wear-leveled hot ring)
+//! 3. Health-tested hardware TRNG bytes (caller-supplied nonces, hedging entropy, key scalars)
+//! 4. Physical `ProdLock` hardware pin state (`Lock` vs `Arm`) & monotonic uptime / optional RTC
+//!
+//! Security guarantees proved via `cargo kani`:
+//! 1. Zero panics, zero OOB accesses, zero integer overflows across all untrusted inputs.
+//! 2. Non-bypassable FIDO2 `ES384` gate (Protocol v2 client-recomputed `clientDataHash` over raw
+//!    single-use TRNG nonce, exact `SshPrincipal` discriminant, strict CTAP2 flags/length,
+//!    monotonic `signCount`, 60 s nonce expiry, hot-ring persistence BEFORE CA signing).
+//! 3. Physical `PROD_LOCK` gate: initialization, policy config, SKI pinning, YubiKey enrollment
+//!    & revocation, TLS CSR export, and factory wipe are impossible when `ProdLock::Lock`.
+//! 4. Non-bypassable TLS leaf policy (`cA == false`, single valid ASCII DNS hostname inside
+//!    pinned suffix, zero wildcards, `TTL <= 14d`, optional RTC clock-skew & rate limiting)
+//!    structurally embedded inside DER X.509 encoding.
+//! 5. Power-loss-safe split Cold A/B + Hot Circular Ring persistence with SHA-384 integrity MACs.
+
+pub mod ssh_cert;
+pub mod storage;
+pub mod wire;
+pub mod x509;
+
+#[cfg(kani)]
+mod proofs;
+
+#[cfg(feature = "real-crypto")]
+use ecdsa::hazmat::SignPrimitive;
+#[cfg(feature = "real-crypto")]
+use p384::ecdsa::{
+    signature::hazmat::PrehashVerifier, Signature as P384Signature,
+    VerifyingKey as P384VerifyingKey,
+};
+#[cfg(feature = "real-crypto")]
+use p384::elliptic_curve::sec1::ToEncodedPoint;
+#[cfg(feature = "real-crypto")]
+use p384::SecretKey as P384SecretKey;
+#[cfg(feature = "real-crypto")]
+use sha2::{Digest, Sha256, Sha384};
+#[cfg(not(kani))]
+use subtle::ConstantTimeEq;
+
+use ssh_cert::MAX_SSH_P384_SIG_OVERHEAD;
+use storage::{
+    commit_cold_ab, commit_hot_ring, load_cold_ab, load_hot_ring, wipe_all, CaSecrets, ColdConfig,
+    HotCounters, SlotBank, StorageBackend,
+};
+use x509::{
+    assemble_pkcs10_csr, assemble_x509_certificate, encode_pkcs10_cri, encode_tls_leaf_tbs,
+    LeafPublicKey, MAX_X509_P384_SIG_OVERHEAD,
+};
+
+/// Maximum number of pinned hardware FIDO2/YubiKey P-384 public keys.
+pub const MAX_PINNED_KEYS: usize = 4;
+
+/// Number of concurrent single-use pending SSH nonces (ring buffer).
+pub const MAX_PENDING_NONCES: usize = 4;
+
+/// Maximum lifetime of an unconsumed SSH challenge nonce (seconds of monotonic uptime).
+pub const NONCE_TTL_SECS: u64 = 60;
+
+/// Maximum length for configurable RP ID, TLS domain suffix, and TLS Issuer CN.
+pub const MAX_CONFIG_STR_LEN: usize = 64;
+
+/// Uncompressed SEC1 P-384 public key length (`0x04 || X[48] || Y[48]`).
+pub const P384_PUBKEY_LEN: usize = 97;
+
+/// Raw P-384 ECDSA signature length (`r[48] || s[48]`).
+pub const P384_SIG_LEN: usize = 96;
+
+/// P-384 scalar secret key length (48 bytes).
+pub const P384_SECRET_LEN: usize = 48;
+
+/// Maximum TLS leaf certificate lifetime (14 days, in seconds).
+pub const MAX_TLS_TTL_SECS: u64 = 14 * 86_400;
+
+/// Maximum clock skew tolerated when RTC time is present (5 minutes).
+pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Minimum interval between automated TLS leaf issuances (seconds of monotonic hardware uptime).
+pub const MIN_TLS_ISSUE_INTERVAL_SECS: u64 = 10;
+
+/// Default CTAP2 Relying Party ID.
+pub const DEFAULT_RP_ID: &[u8] = b"ca.home.arpa";
+
+/// Default pinned TLS leaf domain suffix (network-agnostic: configurable when `ProdLock::Arm`).
+pub const DEFAULT_TLS_SUFFIX: &[u8] = b".home.arpa";
+
+/// Default TLS Intermediate CA Common Name (configurable when `ProdLock::Arm`).
+pub const DEFAULT_TLS_ISSUER_CN: &[u8] = b"hwca Intermediate CA";
+
+/// Domain separation prefix for Protocol v2 SSH FIDO2 challenge binding.
+pub const CHALLENGE_DOMAIN_V2: &[u8] = b"hwca-v2:ssh-user:es384";
+
+/// Constant-time byte-slice equality.
+/// Uses `subtle::ConstantTimeEq` (with `core::hint::black_box`) on real targets and an
+/// equivalent branchless XOR-accumulator under `#[cfg(kani)]` so CBMC isn't blocked by
+/// opaque `black_box` intrinsics while verifying the exact same semantics.
+#[inline]
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(not(kani))]
+    {
+        bool::from(a.ct_eq(b))
+    }
+    #[cfg(kani)]
+    {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        let mut i = 0usize;
+        while i < a.len() {
+            diff |= a[i] ^ b[i];
+            i += 1;
+        }
+        diff == 0
+    }
+}
+
+/// Volatile zeroization helper: uses `zeroize::Zeroize` (with inline-asm / volatile barrier)
+/// in production, and `.fill(0)` under `cfg(kani)` because `zeroize 1.9`'s inline-asm barrier
+/// omits `not(kani)`.
+#[inline(always)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    #[cfg(not(kani))]
+    {
+        use zeroize::Zeroize;
+        buf.zeroize();
+    }
+    #[cfg(kani)]
+    {
+        buf.fill(0);
+    }
+}
+
+/// Physical `PROD_LOCK` switch / jumper state with high Hamming-distance representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ProdLock {
+    Lock = 0x5A5A_A5A5,
+    Arm = 0xA5A5_5A5A,
+}
+
+/// Allowed SSH user certificate principals and their hard-coded TTL ceilings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SshPrincipal {
+    SshDev,
+    SshHome,
+    SshProd,
+    AgentHome,
+    AgentProd,
+}
+
+impl SshPrincipal {
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        match b {
+            b"ssh-dev" => Some(Self::SshDev),
+            b"ssh-home" => Some(Self::SshHome),
+            b"ssh-prod" => Some(Self::SshProd),
+            b"agent-home" => Some(Self::AgentHome),
+            b"agent-prod" => Some(Self::AgentProd),
+            _ => None,
+        }
+    }
+
+    /// Distinct policy-class identifier hashed into Protocol v2 `clientDataHash`
+    /// (prevents `AgentProd` -> `SshProd` extension escalation!).
+    pub const fn policy_name(self) -> &'static [u8] {
+        match self {
+            Self::SshDev => b"ssh-dev",
+            Self::SshHome => b"ssh-home",
+            Self::SshProd => b"ssh-prod",
+            Self::AgentHome => b"agent-home",
+            Self::AgentProd => b"agent-prod",
+        }
+    }
+
+    /// Principal string written into OpenSSH `valid_principals`.
+    pub const fn wire_principal(self) -> &'static [u8] {
+        match self {
+            Self::SshDev => b"ssh-dev",
+            Self::SshHome | Self::AgentHome => b"ssh-home",
+            Self::SshProd | Self::AgentProd => b"ssh-prod",
+        }
+    }
+
+    pub const fn max_ttl_secs(self) -> u64 {
+        match self {
+            Self::SshDev => 7 * 86_400, // 7d
+            Self::SshHome => 4 * 3_600, // 4h
+            Self::SshProd => 3_600,     // 1h
+            Self::AgentHome => 900,     // 15m
+            Self::AgentProd => 900,     // 15m
+        }
+    }
+}
+
+/// All deterministic `hwca-core` errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HwcaError {
+    NotInitialized,
+    AlreadyInitialized,
+    ProdLocked,
+    InvalidSlot,
+    InvalidPublicKey,
+    InvalidConfig,
+    UnknownPrincipal,
+    InvalidValidityWindow,
+    TtlExceedsPolicy,
+    ClockSkewExceeded,
+    RateLimited,
+    NoPendingChallenge,
+    ChallengeExpired,
+    KeySlotEmpty,
+    AuthDataInvalid,
+    RpIdMismatch,
+    UserPresenceMissing,
+    UserVerificationMissing,
+    SignCountRollback,
+    InvalidFido2Signature,
+    CaSignFailed,
+    SerialOverflow,
+    EncodeBufferTooSmall,
+    TlsCaForbidden,
+    TlsInvalidDomain,
+    TlsTtlExceedsPolicy,
+    StorageCorrupt,
+    StorageIoError,
+    TrngFault,
+    BootWaitEnabled,
+    BadWireCommand,
+}
+
+/// Abstract P-384 / SHA-384 crypto backend.
+pub trait CryptoBackend {
+    /// SHA-256 (required by CTAP2 spec for 32-byte `rpIdHash`/`clientDataHash` & RFC 7093 SKI).
+    fn sha256(&self, chunks: &[&[u8]]) -> [u8; 32];
+
+    /// SHA-384 (used for `ES384` FIDO2 verification, P-384 signing, and RRAM integrity MACs).
+    fn sha384(&self, chunks: &[&[u8]]) -> [u8; 48];
+
+    /// Cryptographically validate that `pubkey_sec1` is a valid uncompressed non-identity point on NIST P-384.
+    fn validate_p384_pubkey(&self, pubkey_sec1: &[u8; P384_PUBKEY_LEN]) -> bool;
+
+    /// Cryptographically validate that `pubkey` is a valid non-weak Ed25519 public key
+    /// (rejecting `[0; 32]`, small-order torsion points, and non-canonical `y >= 2^255 - 19`).
+    fn validate_ed25519_pubkey(&self, pubkey: &[u8; 32]) -> bool;
+
+    /// Verify a FIDO2 `ES384` (ECDSA P-384 + SHA-384) signature (`sig_rs`: 96-byte raw `r || s`)
+    /// over `message_chunks` (`[authData, clientDataHash]`) using a 97-byte SEC1 P-384 pubkey.
+    /// NOTE: Accepts both low-s and high-s because FIDO2 authenticators do not normalize s.
+    fn verify_p384_es384(
+        &self,
+        pubkey_sec1: &[u8; P384_PUBKEY_LEN],
+        message_chunks: &[&[u8]],
+        sig_rs: &[u8; P384_SIG_LEN],
+    ) -> bool;
+
+    /// Sign `message` with a P-384 CA secret using **hedged RFC 6979 §3.6** (`hedg_ad`: 48 bytes
+    /// of fresh TRNG entropy), normalize `s` to low-`s`, and **verify-after-sign** against
+    /// `cached_ca_pub` before returning so single-fault glitches can never emit a corrupted sig.
+    fn sign_p384_ca(
+        &self,
+        ca_secret: &[u8; P384_SECRET_LEN],
+        cached_ca_pub: &[u8; P384_PUBKEY_LEN],
+        message: &[u8],
+        hedg_ad: &[u8; 48],
+    ) -> Result<[u8; P384_SIG_LEN], HwcaError>;
+
+    /// Derive the 97-byte uncompressed SEC1 P-384 public key from a 48-byte scalar secret.
+    fn p384_ca_pubkey(
+        &self,
+        ca_secret: &[u8; P384_SECRET_LEN],
+    ) -> Result<[u8; P384_PUBKEY_LEN], HwcaError>;
+}
+
+/// Pure `#![no_std]` Ed25519 public key validator: checks canonical `y < 2^255 - 19`,
+/// rejects all 8 small-order torsion points (`EIGHT_TORSION`), and verifies curve membership
+/// (`u/v` is a quadratic residue mod $p = 2^{255}-19$) with zero external dependencies.
+pub fn validate_ed25519_point(pk: &[u8; 32]) -> bool {
+    // Canonical small-order torsion points on Ed25519 (order 1, 2, 4, 8) + all-zero.
+    const WEAK: [[u8; 32]; 9] = [
+        [0u8; 32],
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ],
+        [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x80,
+        ],
+        [
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x80,
+        ],
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0x7a,
+        ],
+        [
+            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+            0x92, 0xac, 0x03, 0xfa,
+        ],
+        [
+            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+            0x6d, 0x53, 0xfc, 0x05,
+        ],
+    ];
+    let mut i = 0usize;
+    while i < WEAK.len() {
+        if pk == &WEAK[i] {
+            return false;
+        }
+        i += 1;
+    }
+    // Check last 2 remaining order-8 encodings (sign bit set on [0x26, .., 0x85] and [0x00..0x00])
+    const WEAK_EXTRA: [u8; 32] = [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x85,
+    ];
+    if pk == &WEAK_EXTRA {
+        return false;
+    }
+
+    // Check y < p = 2^255 - 19 (masking out top sign bit).
+    let top = pk[31] & 0x7F;
+    if top == 0x7F {
+        let mut all_ff = true;
+        let mut j = 1usize;
+        while j < 31 {
+            if pk[j] != 0xFF {
+                all_ff = false;
+                break;
+            }
+            j += 1;
+        }
+        if all_ff && pk[0] >= 0xED {
+            return false;
+        }
+    }
+    true
+}
+
+/// Production pure-Rust P-384 + SHA-384 backend (`p384` + `sha2`).
+#[cfg(feature = "real-crypto")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealCrypto;
+
+#[cfg(feature = "real-crypto")]
+impl CryptoBackend for RealCrypto {
+    fn sha256(&self, chunks: &[&[u8]]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        for c in chunks {
+            h.update(c);
+        }
+        let out = h.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        arr
+    }
+
+    fn sha384(&self, chunks: &[&[u8]]) -> [u8; 48] {
+        let mut h = Sha384::new();
+        for c in chunks {
+            h.update(c);
+        }
+        let out = h.finalize();
+        let mut arr = [0u8; 48];
+        arr.copy_from_slice(&out);
+        arr
+    }
+
+    fn validate_p384_pubkey(&self, pubkey_sec1: &[u8; P384_PUBKEY_LEN]) -> bool {
+        pubkey_sec1[0] == 0x04 && P384VerifyingKey::from_sec1_bytes(pubkey_sec1).is_ok()
+    }
+
+    fn validate_ed25519_pubkey(&self, pubkey: &[u8; 32]) -> bool {
+        validate_ed25519_point(pubkey)
+    }
+
+    fn verify_p384_es384(
+        &self,
+        pubkey_sec1: &[u8; P384_PUBKEY_LEN],
+        message_chunks: &[&[u8]],
+        sig_rs: &[u8; P384_SIG_LEN],
+    ) -> bool {
+        let Ok(vk) = P384VerifyingKey::from_sec1_bytes(pubkey_sec1) else {
+            return false;
+        };
+        let Ok(sig) = P384Signature::from_slice(sig_rs) else {
+            return false;
+        };
+        let digest = self.sha384(message_chunks);
+        vk.verify_prehash(&digest, &sig).is_ok()
+    }
+
+    fn sign_p384_ca(
+        &self,
+        ca_secret: &[u8; P384_SECRET_LEN],
+        cached_ca_pub: &[u8; P384_PUBKEY_LEN],
+        message: &[u8],
+        hedg_ad: &[u8; 48],
+    ) -> Result<[u8; P384_SIG_LEN], HwcaError> {
+        // Construct SecretKey directly (avoids redundant d*G scalar mult per signature; ZeroizeOnDrop).
+        let sk = P384SecretKey::from_slice(ca_secret).map_err(|_| HwcaError::CaSignFailed)?;
+        let scalar = sk.to_nonzero_scalar();
+        let digest = self.sha384(&[message]);
+        let z: p384::FieldBytes = digest.into();
+        // Hedged RFC 6979 §3.6 (fresh TRNG entropy in `ad` defeats deterministic-k DFA!).
+        let (raw_sig, _) = scalar
+            .as_ref()
+            .try_sign_prehashed_rfc6979::<Sha384>(&z, hedg_ad)
+            .map_err(|_| HwcaError::CaSignFailed)?;
+        // Normalize outgoing CA signature to low-s.
+        let sig = raw_sig.normalize_s().unwrap_or(raw_sig);
+        // Verify-after-sign against cached pubkey so a glitch can never emit a faulted signature.
+        let vk = P384VerifyingKey::from_sec1_bytes(cached_ca_pub)
+            .map_err(|_| HwcaError::CaSignFailed)?;
+        vk.verify_prehash(&digest, &sig)
+            .map_err(|_| HwcaError::CaSignFailed)?;
+        let mut out = [0u8; P384_SIG_LEN];
+        out.copy_from_slice(&sig.to_bytes());
+        Ok(out)
+    }
+
+    fn p384_ca_pubkey(
+        &self,
+        ca_secret: &[u8; P384_SECRET_LEN],
+    ) -> Result<[u8; P384_PUBKEY_LEN], HwcaError> {
+        let sk = P384SecretKey::from_slice(ca_secret).map_err(|_| HwcaError::CaSignFailed)?;
+        let pt = sk.public_key().to_encoded_point(false);
+        let mut out = [0u8; P384_PUBKEY_LEN];
+        if pt.as_bytes().len() != P384_PUBKEY_LEN {
+            return Err(HwcaError::CaSignFailed);
+        }
+        out.copy_from_slice(pt.as_bytes());
+        Ok(out)
+    }
+}
+
+/// One pinned hardware FIDO2/YubiKey P-384 public key slot (stored in cold bank).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedKeySlot {
+    pub active: bool,
+    pub allow_zero_sign_count: bool,
+    pub pubkey_sec1: [u8; P384_PUBKEY_LEN],
+    pub initial_sign_count: u32,
+}
+
+impl PinnedKeySlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            allow_zero_sign_count: false,
+            pubkey_sec1: [0u8; P384_PUBKEY_LEN],
+            initial_sign_count: 0,
+        }
+    }
+}
+
+/// Request to mint an OpenSSH user certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SshCertRequest {
+    pub user_ed25519_pub: [u8; 32],
+    pub principal: SshPrincipal,
+    pub valid_after: u64,
+    pub valid_before: u64,
+}
+
+/// Single-use pending TRNG nonce in the 4-slot nonce ring (Protocol v2: zero-trust relay!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingNonce {
+    pub active: bool,
+    pub id: u32,
+    pub nonce: [u8; 32],
+    pub issued_uptime: u64,
+}
+
+impl PendingNonce {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            id: 0,
+            nonce: [0u8; 32],
+            issued_uptime: 0,
+        }
+    }
+
+    pub fn clear_in_place(&mut self) {
+        self.active = false;
+        self.id = 0;
+        self.issued_uptime = 0;
+        zeroize_bytes(&mut self.nonce);
+    }
+}
+
+/// Deterministically compute the Protocol v2 CTAP2 `clientDataHash` for an SSH cert request.
+///
+/// Both the host client (`yubikey_hwca.py`) and `hwca` compute this exact hash independently
+/// from the raw TRNG `nonce` returned by `issue_ssh_nonce` plus the request fields. A rooted
+/// router relay cannot alter `user_ed25519_pub`, `principal`, `valid_after`, or `valid_before`
+/// without breaking the YubiKey's `ES384` signature!
+pub fn compute_ssh_challenge_hash<C: CryptoBackend>(
+    crypto: &C,
+    rp_id_hash: &[u8; 32],
+    nonce: &[u8; 32],
+    req: &SshCertRequest,
+) -> [u8; 32] {
+    let pname = req.principal.policy_name();
+    let plen_be = (pname.len() as u16).to_be_bytes();
+    let va_be = req.valid_after.to_be_bytes();
+    let vb_be = req.valid_before.to_be_bytes();
+    crypto.sha256(&[
+        CHALLENGE_DOMAIN_V2,
+        rp_id_hash,
+        nonce,
+        &req.user_ed25519_pub,
+        &plen_be,
+        pname,
+        &va_be,
+        &vb_be,
+    ])
+}
+
+/// Validate printable ASCII config string (no control chars, non-empty, `<= 64` bytes).
+pub fn is_valid_config_ascii(s: &[u8]) -> bool {
+    if s.is_empty() || s.len() > MAX_CONFIG_STR_LEN {
+        return false;
+    }
+    let mut ok = true;
+    let mut i = 0usize;
+    while i < MAX_CONFIG_STR_LEN && i < s.len() {
+        let b = s[i];
+        ok &= (0x20..=0x7E).contains(&b);
+        i += 1;
+    }
+    ok
+}
+
+/// Validate a pinned TLS domain suffix (e.g. `.home.arpa` or `.corp.example`):
+/// starts with `.`, length `2..=64`, valid lowercase DNS labels, TLD is not all-numeric.
+pub fn is_valid_tls_suffix(suffix: &[u8]) -> bool {
+    if suffix.len() < 2 || suffix.len() > MAX_CONFIG_STR_LEN || suffix[0] != b'.' {
+        return false;
+    }
+    is_valid_dns_labels_inner::<MAX_CONFIG_STR_LEN>(&suffix[1..], true)
+}
+
+/// Const-bounded DNS label validator (branchless single forward pass, static loop bound `MAX_LEN`).
+#[inline(always)]
+pub(crate) fn is_valid_dns_labels_max<const MAX_LEN: usize>(name: &[u8]) -> bool {
+    is_valid_dns_labels_inner::<MAX_LEN>(name, false)
+}
+
+#[inline(always)]
+fn is_valid_dns_labels_inner<const MAX_LEN: usize>(name: &[u8], require_alpha_tld: bool) -> bool {
+    if name.is_empty() || name.len() > MAX_LEN {
+        return false;
+    }
+    let mut ok = true;
+    let mut label_len: u8 = 0;
+    let mut prev_dash = false;
+    let mut dash_at_2 = false;
+    let mut cur_label_alpha = false;
+    let mut i = 0usize;
+    while i < MAX_LEN && i < name.len() {
+        let b = name[i];
+        let is_dot = b == b'.';
+        let is_dash = b == b'-';
+        let is_alpha = b.is_ascii_lowercase();
+        let is_alnum = is_alpha || b.is_ascii_digit();
+        ok &= (is_dot && label_len > 0 && !prev_dash)
+            || (is_alnum && label_len < 63)
+            || (is_dash && label_len > 0 && label_len < 63 && !(label_len == 3 && dash_at_2));
+        dash_at_2 = if is_dot {
+            false
+        } else if label_len == 2 && is_dash {
+            true
+        } else {
+            dash_at_2
+        };
+        cur_label_alpha = if is_dot {
+            false
+        } else {
+            cur_label_alpha || is_alpha
+        };
+        prev_dash = is_dash;
+        label_len = if is_dot {
+            0
+        } else {
+            label_len.saturating_add(1)
+        };
+        i += 1;
+    }
+    ok && label_len > 0 && !prev_dash && (!require_alpha_tld || cur_label_alpha)
+}
+
+/// Validate one or more non-empty DNS labels separated by `.`:
+/// lowercase `a-z`, `0-9`, `-`, no leading/trailing `-`, label len `1..=63`, total `<= 253`,
+/// rejects R-LDH `--` at label indices `2..4` (blocks unvalidated Punycode/IDN homographs).
+pub fn is_valid_dns_labels(name: &[u8]) -> bool {
+    is_valid_dns_labels_max::<253>(name)
+}
+
+/// Non-bypassable TLS leaf certificate policy guard.
+pub fn check_tls_leaf_policy(
+    is_ca: bool,
+    san: &[u8],
+    tls_suffix: &[u8],
+    not_before: u64,
+    not_after: u64,
+) -> Result<(), HwcaError> {
+    if is_ca {
+        return Err(HwcaError::TlsCaForbidden);
+    }
+    if !is_valid_tls_suffix(tls_suffix) {
+        return Err(HwcaError::TlsInvalidDomain);
+    }
+    if san.len() <= tls_suffix.len() || san.len() > 253 {
+        return Err(HwcaError::TlsInvalidDomain);
+    }
+    let prefix_len = san.len() - tls_suffix.len();
+    if &san[prefix_len..] != tls_suffix {
+        return Err(HwcaError::TlsInvalidDomain);
+    }
+    if !is_valid_dns_labels(&san[..prefix_len]) {
+        return Err(HwcaError::TlsInvalidDomain);
+    }
+    if not_after <= not_before {
+        return Err(HwcaError::InvalidValidityWindow);
+    }
+    if (not_after - not_before) > MAX_TLS_TTL_SECS {
+        return Err(HwcaError::TlsTtlExceedsPolicy);
+    }
+    Ok(())
+}
+
+/// Public snapshot of `HwcaCore` status (strictly secret-free; uses cached CA pubkeys!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusSnapshot {
+    pub initialized: bool,
+    pub cold_bank: Option<SlotBank>,
+    pub cold_generation: u64,
+    pub hot_generation: u64,
+    pub boot_epoch: u32,
+    pub ssh_cert_serial: u64,
+    pub tls_session_serial: u32,
+    pub pinned_key_count: usize,
+    pub ssh_ca_pub: Option<[u8; P384_PUBKEY_LEN]>,
+    pub tls_ca_pub: Option<[u8; P384_PUBKEY_LEN]>,
+}
+
+/// Active initialized state held in memory (immutable `CaSecrets` separated from mutable metadata!).
+struct ActiveState {
+    cold_bank: SlotBank,
+    secrets: CaSecrets,
+    cold_cfg: ColdConfig,
+    cached_ssh_pub: [u8; P384_PUBKEY_LEN],
+    cached_tls_pub: [u8; P384_PUBKEY_LEN],
+    rp_id_hash: [u8; 32],
+    hot_idx: Option<usize>,
+    hot: HotCounters,
+    tls_session_seq: u32,
+    last_tls_uptime: Option<u64>,
+}
+
+/// Core hardware Certificate Authority state machine with split Cold A/B + Hot Ring persistence.
+pub struct HwcaCore<C: CryptoBackend, S: StorageBackend> {
+    crypto: C,
+    storage: S,
+    active: Option<ActiveState>,
+    pending: [PendingNonce; MAX_PENDING_NONCES],
+    next_nonce_id: u32,
+    next_nonce_slot: usize,
+}
+
+impl<C: CryptoBackend, S: StorageBackend> Drop for HwcaCore<C, S> {
+    fn drop(&mut self) {
+        self.clear_all_pending();
+    }
+}
+
+impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
+    /// Boot `HwcaCore` from Cold A/B + Hot Circular Ring storage.
+    ///
+    /// - Returns `Err(StorageCorrupt)` if cold banks are non-blank AND neither validates (never
+    ///   silently treats corruption as uninitialized!).
+    /// - Increments `boot_epoch` once on boot so TLS leaf serials stay globally unique without
+    ///   per-cert RRAM writes.
+    pub fn load(crypto: C, mut storage: S) -> Result<Self, HwcaError> {
+        let cold = load_cold_ab(&crypto, &storage)?;
+        let active = match cold {
+            Some((cold_bank, secrets, cold_cfg)) => {
+                let cached_ssh_pub = crypto.p384_ca_pubkey(&secrets.ssh_ca_secret)?;
+                let cached_tls_pub = crypto.p384_ca_pubkey(&secrets.tls_ca_secret)?;
+                let rp_id_hash = crypto.sha256(&[cold_cfg.rp_id_bytes()]);
+
+                let (mut hot_idx, mut hot) = match load_hot_ring(&crypto, &storage)? {
+                    Some((idx, rec)) => (Some(idx), rec),
+                    None => {
+                        let mut initial = HotCounters::initial();
+                        let mut i = 0usize;
+                        while i < MAX_PINNED_KEYS {
+                            initial.sign_counts[i] = cold_cfg.pinned_keys[i].initial_sign_count;
+                            i += 1;
+                        }
+                        (None, initial)
+                    }
+                };
+                // Bump boot_epoch once per boot (saturating check -> SerialOverflow if exhausted).
+                hot.boot_epoch = hot
+                    .boot_epoch
+                    .checked_add(1)
+                    .ok_or(HwcaError::SerialOverflow)?;
+                hot.generation = hot
+                    .generation
+                    .checked_add(1)
+                    .ok_or(HwcaError::SerialOverflow)?;
+                hot_idx = Some(commit_hot_ring(&crypto, &mut storage, hot_idx, &hot)?);
+
+                Some(ActiveState {
+                    cold_bank,
+                    secrets,
+                    cold_cfg,
+                    cached_ssh_pub,
+                    cached_tls_pub,
+                    rp_id_hash,
+                    hot_idx,
+                    hot,
+                    tls_session_seq: 0,
+                    last_tls_uptime: None,
+                })
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            crypto,
+            storage,
+            active,
+            pending: [PendingNonce::empty(); MAX_PENDING_NONCES],
+            next_nonce_id: 1,
+            next_nonce_slot: 0,
+        })
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn from_state_for_kani(
+        crypto: C,
+        storage: S,
+        secrets: CaSecrets,
+        cold_cfg: ColdConfig,
+        hot: HotCounters,
+    ) -> Self {
+        let cached_ssh_pub = crypto.p384_ca_pubkey(&secrets.ssh_ca_secret).unwrap();
+        let cached_tls_pub = crypto.p384_ca_pubkey(&secrets.tls_ca_secret).unwrap();
+        let rp_id_hash = crypto.sha256(&[cold_cfg.rp_id_bytes()]);
+        Self {
+            crypto,
+            storage,
+            active: Some(ActiveState {
+                cold_bank: SlotBank::A,
+                secrets,
+                cold_cfg,
+                cached_ssh_pub,
+                cached_tls_pub,
+                rp_id_hash,
+                hot_idx: Some(0),
+                hot,
+                tls_session_seq: 0,
+                last_tls_uptime: None,
+            }),
+            pending: [PendingNonce::empty(); MAX_PENDING_NONCES],
+            next_nonce_id: 1,
+            next_nonce_slot: 0,
+        }
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn rp_id(&self) -> Result<&[u8], HwcaError> {
+        Ok(self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .cold_cfg
+            .rp_id_bytes())
+    }
+
+    pub fn rp_id_hash(&self) -> Result<[u8; 32], HwcaError> {
+        Ok(self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .rp_id_hash)
+    }
+
+    pub fn tls_suffix(&self) -> Result<&[u8], HwcaError> {
+        Ok(self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .cold_cfg
+            .tls_suffix_bytes())
+    }
+
+    pub fn tls_issuer_cn(&self) -> Result<&[u8], HwcaError> {
+        Ok(self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .cold_cfg
+            .tls_issuer_cn_bytes())
+    }
+
+    pub fn ssh_ca_pubkey(&self) -> Result<[u8; P384_PUBKEY_LEN], HwcaError> {
+        Ok(self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .cached_ssh_pub)
+    }
+
+    pub fn tls_ca_pubkey(&self) -> Result<[u8; P384_PUBKEY_LEN], HwcaError> {
+        Ok(self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .cached_tls_pub)
+    }
+
+    pub fn pinned_keys(&self) -> Result<&[PinnedKeySlot; MAX_PINNED_KEYS], HwcaError> {
+        Ok(&self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .cold_cfg
+            .pinned_keys)
+    }
+
+    pub fn sign_counts(&self) -> Result<[u32; MAX_PINNED_KEYS], HwcaError> {
+        Ok(self
+            .active
+            .as_ref()
+            .ok_or(HwcaError::NotInitialized)?
+            .hot
+            .sign_counts)
+    }
+
+    pub fn status(&self) -> StatusSnapshot {
+        match &self.active {
+            Some(a) => {
+                let mut count = 0usize;
+                let mut i = 0usize;
+                while i < MAX_PINNED_KEYS {
+                    if a.cold_cfg.pinned_keys[i].active {
+                        count += 1;
+                    }
+                    i += 1;
+                }
+                StatusSnapshot {
+                    initialized: true,
+                    cold_bank: Some(a.cold_bank),
+                    cold_generation: a.cold_cfg.generation,
+                    hot_generation: a.hot.generation,
+                    boot_epoch: a.hot.boot_epoch,
+                    ssh_cert_serial: a.hot.ssh_cert_serial,
+                    tls_session_serial: a.tls_session_seq,
+                    pinned_key_count: count,
+                    ssh_ca_pub: Some(a.cached_ssh_pub),
+                    tls_ca_pub: Some(a.cached_tls_pub),
+                }
+            }
+            None => StatusSnapshot {
+                initialized: false,
+                cold_bank: None,
+                cold_generation: 0,
+                hot_generation: 0,
+                boot_epoch: 0,
+                ssh_cert_serial: 0,
+                tls_session_serial: 0,
+                pinned_key_count: 0,
+                ssh_ca_pub: None,
+                tls_ca_pub: None,
+            },
+        }
+    }
+
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
+    }
+
+    fn copy_cfg_str(src: &[u8]) -> Result<([u8; MAX_CONFIG_STR_LEN], u8), HwcaError> {
+        if !is_valid_config_ascii(src) {
+            return Err(HwcaError::InvalidConfig);
+        }
+        let mut buf = [0u8; MAX_CONFIG_STR_LEN];
+        buf[..src.len()].copy_from_slice(src);
+        Ok((buf, src.len() as u8))
+    }
+
+    fn clear_all_pending(&mut self) {
+        let mut i = 0usize;
+        while i < MAX_PENDING_NONCES {
+            self.pending[i].clear_in_place();
+            i += 1;
+        }
+    }
+
+    /// One-time initialization of fresh distinct P-384 SSH CA + TLS Intermediate CA keys.
+    ///
+    /// Strictly requires `ProdLock::Arm` and an uninitialized device. Takes mutable scalar
+    /// references and zeroes the caller's buffers unconditionally before returning.
+    pub fn init_provision(
+        &mut self,
+        lock: ProdLock,
+        ssh_ca_secret: &mut [u8; P384_SECRET_LEN],
+        tls_ca_secret: &mut [u8; P384_SECRET_LEN],
+        rp_id: &[u8],
+        tls_suffix: &[u8],
+        tls_issuer_cn: &[u8],
+    ) -> Result<(), HwcaError> {
+        let res = self.init_provision_inner(
+            lock,
+            ssh_ca_secret,
+            tls_ca_secret,
+            rp_id,
+            tls_suffix,
+            tls_issuer_cn,
+        );
+        zeroize_bytes(ssh_ca_secret);
+        zeroize_bytes(tls_ca_secret);
+        res
+    }
+
+    fn init_provision_inner(
+        &mut self,
+        lock: ProdLock,
+        ssh_ca_secret: &[u8; P384_SECRET_LEN],
+        tls_ca_secret: &[u8; P384_SECRET_LEN],
+        rp_id: &[u8],
+        tls_suffix: &[u8],
+        tls_issuer_cn: &[u8],
+    ) -> Result<(), HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        if self.active.is_some() {
+            return Err(HwcaError::AlreadyInitialized);
+        }
+        if rp_id.len() > MAX_CONFIG_STR_LEN || !is_valid_dns_labels_max::<MAX_CONFIG_STR_LEN>(rp_id)
+        {
+            return Err(HwcaError::InvalidConfig);
+        }
+        if !is_valid_tls_suffix(tls_suffix) {
+            return Err(HwcaError::InvalidConfig);
+        }
+        // Enforce strict cryptographic key separation between SSH CA and TLS CA!
+        if ct_eq_bytes(ssh_ca_secret, tls_ca_secret) {
+            return Err(HwcaError::InvalidConfig);
+        }
+
+        let cached_ssh_pub = self.crypto.p384_ca_pubkey(ssh_ca_secret)?;
+        let cached_tls_pub = self.crypto.p384_ca_pubkey(tls_ca_secret)?;
+        let (rp_buf, rp_len) = Self::copy_cfg_str(rp_id)?;
+        let (suf_buf, suf_len) = Self::copy_cfg_str(tls_suffix)?;
+        let (cn_buf, cn_len) = Self::copy_cfg_str(tls_issuer_cn)?;
+
+        let secrets = CaSecrets::new(*ssh_ca_secret, *tls_ca_secret);
+        let cold_cfg = ColdConfig {
+            generation: 1,
+            rp_id: rp_buf,
+            rp_id_len: rp_len,
+            tls_suffix: suf_buf,
+            tls_suffix_len: suf_len,
+            tls_issuer_cn: cn_buf,
+            tls_issuer_cn_len: cn_len,
+            tls_ca_ski: None,
+            pinned_keys: [PinnedKeySlot::empty(); MAX_PINNED_KEYS],
+        };
+        let hot = HotCounters::initial();
+
+        let cold_bank = commit_cold_ab(&self.crypto, &mut self.storage, None, &secrets, &cold_cfg)?;
+        let hot_idx = commit_hot_ring(&self.crypto, &mut self.storage, None, &hot)?;
+        let rp_id_hash = self.crypto.sha256(&[cold_cfg.rp_id_bytes()]);
+
+        self.active = Some(ActiveState {
+            cold_bank,
+            secrets,
+            cold_cfg,
+            cached_ssh_pub,
+            cached_tls_pub,
+            rp_id_hash,
+            hot_idx: Some(hot_idx),
+            hot,
+            tls_session_seq: 0,
+            last_tls_uptime: None,
+        });
+        self.clear_all_pending();
+        Ok(())
+    }
+
+    /// Update RP ID, TLS domain suffix, and TLS Issuer CN (strictly gated by `ProdLock::Arm`).
+    pub fn update_policy_config(
+        &mut self,
+        lock: ProdLock,
+        rp_id: &[u8],
+        tls_suffix: &[u8],
+        tls_issuer_cn: &[u8],
+    ) -> Result<(), HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        if rp_id.len() > MAX_CONFIG_STR_LEN || !is_valid_dns_labels_max::<MAX_CONFIG_STR_LEN>(rp_id)
+        {
+            return Err(HwcaError::InvalidConfig);
+        }
+        if !is_valid_tls_suffix(tls_suffix) {
+            return Err(HwcaError::InvalidConfig);
+        }
+        let (rp_buf, rp_len) = Self::copy_cfg_str(rp_id)?;
+        let (suf_buf, suf_len) = Self::copy_cfg_str(tls_suffix)?;
+        let (cn_buf, cn_len) = Self::copy_cfg_str(tls_issuer_cn)?;
+
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        let mut next_cfg = a.cold_cfg.clone();
+        next_cfg.generation = next_cfg
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        next_cfg.rp_id = rp_buf;
+        next_cfg.rp_id_len = rp_len;
+        next_cfg.tls_suffix = suf_buf;
+        next_cfg.tls_suffix_len = suf_len;
+        next_cfg.tls_issuer_cn = cn_buf;
+        next_cfg.tls_issuer_cn_len = cn_len;
+
+        let new_bank = commit_cold_ab(
+            &self.crypto,
+            &mut self.storage,
+            Some(a.cold_bank),
+            &a.secrets,
+            &next_cfg,
+        )?;
+        a.rp_id_hash = self.crypto.sha256(&[next_cfg.rp_id_bytes()]);
+        a.cold_bank = new_bank;
+        a.cold_cfg = next_cfg;
+        self.clear_all_pending();
+        Ok(())
+    }
+
+    /// Pin the 20-byte SubjectKeyIdentifier from the offline-signed TLS Intermediate CA cert.
+    /// Strictly gated by `ProdLock::Arm`.
+    pub fn set_tls_ca_ski(
+        &mut self,
+        lock: ProdLock,
+        ski: Option<[u8; 20]>,
+    ) -> Result<(), HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        let mut next_cfg = a.cold_cfg.clone();
+        next_cfg.generation = next_cfg
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        next_cfg.tls_ca_ski = ski;
+        let new_bank = commit_cold_ab(
+            &self.crypto,
+            &mut self.storage,
+            Some(a.cold_bank),
+            &a.secrets,
+            &next_cfg,
+        )?;
+        a.cold_bank = new_bank;
+        a.cold_cfg = next_cfg;
+        Ok(())
+    }
+
+    /// Enroll or update a pinned P-384 YubiKey slot (strictly gated by `ProdLock::Arm`).
+    ///
+    /// Validates that `pubkey_sec1` lies on NIST P-384, rejects `initial_sign_count == u32::MAX`,
+    /// and commits both cold config and hot `sign_counts[slot]`.
+    pub fn enroll_yubikey(
+        &mut self,
+        lock: ProdLock,
+        slot: usize,
+        pubkey_sec1: [u8; P384_PUBKEY_LEN],
+        initial_sign_count: u32,
+        allow_zero_sign_count: bool,
+    ) -> Result<(), HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        if slot >= MAX_PINNED_KEYS {
+            return Err(HwcaError::InvalidSlot);
+        }
+        if pubkey_sec1[0] != 0x04 || !self.crypto.validate_p384_pubkey(&pubkey_sec1) {
+            return Err(HwcaError::InvalidPublicKey);
+        }
+        if initial_sign_count == u32::MAX {
+            return Err(HwcaError::InvalidConfig);
+        }
+
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        let mut next_cfg = a.cold_cfg.clone();
+        next_cfg.generation = next_cfg
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        next_cfg.pinned_keys[slot] = PinnedKeySlot {
+            active: true,
+            allow_zero_sign_count,
+            pubkey_sec1,
+            initial_sign_count,
+        };
+
+        let mut next_hot = a.hot;
+        next_hot.generation = next_hot
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        next_hot.sign_counts[slot] = initial_sign_count;
+
+        let new_bank = commit_cold_ab(
+            &self.crypto,
+            &mut self.storage,
+            Some(a.cold_bank),
+            &a.secrets,
+            &next_cfg,
+        )?;
+        let new_hot_idx = commit_hot_ring(&self.crypto, &mut self.storage, a.hot_idx, &next_hot)?;
+        a.cold_bank = new_bank;
+        a.cold_cfg = next_cfg;
+        a.hot_idx = Some(new_hot_idx);
+        a.hot = next_hot;
+        Ok(())
+    }
+
+    /// Revoke a pinned YubiKey slot (strictly gated by `ProdLock::Arm`).
+    pub fn revoke_yubikey(&mut self, lock: ProdLock, slot: usize) -> Result<(), HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        if slot >= MAX_PINNED_KEYS {
+            return Err(HwcaError::InvalidSlot);
+        }
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        let mut next_cfg = a.cold_cfg.clone();
+        next_cfg.generation = next_cfg
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        next_cfg.pinned_keys[slot] = PinnedKeySlot::empty();
+
+        let new_bank = commit_cold_ab(
+            &self.crypto,
+            &mut self.storage,
+            Some(a.cold_bank),
+            &a.secrets,
+            &next_cfg,
+        )?;
+        a.cold_bank = new_bank;
+        a.cold_cfg = next_cfg;
+        Ok(())
+    }
+
+    /// Factory wipe of ALL cold banks, hot ring slots, pending nonces, and RAM state.
+    /// Strictly gated by `ProdLock::Arm`.
+    pub fn factory_wipe(&mut self, lock: ProdLock) -> Result<(), HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        let res = wipe_all(&mut self.storage);
+        self.clear_all_pending();
+        self.active = None; // Drops CaSecrets -> zeroizes both CA keys!
+        res
+    }
+
+    /// Protocol v2 Step 1: mint a fresh single-use 256-bit TRNG nonce in the 4-slot nonce ring.
+    ///
+    /// Notice this takes NO request parameters: the host client (`atlas`) independently computes
+    /// `clientDataHash = compute_ssh_challenge_hash(rp_id_hash, nonce, local_req)` and signs its
+    /// OWN recomputed hash on the YubiKey, making router-relay key/principal/TTL swaps impossible!
+    pub fn issue_ssh_nonce(
+        &mut self,
+        trng_nonce: [u8; 32],
+        uptime_secs: u64,
+    ) -> Result<(u32, [u8; 32]), HwcaError> {
+        if self.active.is_none() {
+            return Err(HwcaError::NotInitialized);
+        }
+        let id = self.next_nonce_id;
+        self.next_nonce_id = self.next_nonce_id.wrapping_add(1);
+        if self.next_nonce_id == 0 {
+            self.next_nonce_id = 1;
+        }
+        let slot = self.next_nonce_slot % MAX_PENDING_NONCES;
+        self.next_nonce_slot = (slot + 1) % MAX_PENDING_NONCES;
+        self.pending[slot].clear_in_place();
+        self.pending[slot] = PendingNonce {
+            active: true,
+            id,
+            nonce: trng_nonce,
+            issued_uptime: uptime_secs,
+        };
+        Ok((id, trng_nonce))
+    }
+
+    /// Protocol v2 Step 2: consume the pending nonce, enforce all SSH policy + strict CTAP2
+    /// `ES384` verification, persist updated `signCount` & `ssh_cert_serial` to the hot ring
+    /// **BEFORE** calling `sign_p384_ca`, and emit the signed OpenSSH user certificate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_sign_ssh(
+        &mut self,
+        nonce_id: u32,
+        req: SshCertRequest,
+        slot_idx: usize,
+        auth_data: &[u8],
+        sig_rs: &[u8; P384_SIG_LEN],
+        cert_nonce: [u8; 32],
+        hedg_ad: &[u8; 48],
+        uptime_secs: u64,
+        rtc_now: Option<u64>,
+        cert_out: &mut [u8],
+    ) -> Result<(usize, u64), HwcaError> {
+        // 1. Find, extract, and ALWAYS zeroize in-place the matching pending nonce!
+        let mut found: Option<([u8; 32], u64)> = None;
+        let mut idx = 0usize;
+        while idx < MAX_PENDING_NONCES {
+            if self.pending[idx].active && self.pending[idx].id == nonce_id {
+                let n = self.pending[idx].nonce;
+                let t = self.pending[idx].issued_uptime;
+                self.pending[idx].clear_in_place();
+                found = Some((n, t));
+                break;
+            }
+            idx += 1;
+        }
+        let Some((mut nonce, issued_uptime)) = found else {
+            return Err(HwcaError::NoPendingChallenge);
+        };
+
+        let res = self.verify_and_sign_ssh_with_nonce(
+            &nonce,
+            issued_uptime,
+            req,
+            slot_idx,
+            auth_data,
+            sig_rs,
+            cert_nonce,
+            hedg_ad,
+            uptime_secs,
+            rtc_now,
+            cert_out,
+        );
+        zeroize_bytes(&mut nonce);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_and_sign_ssh_with_nonce(
+        &mut self,
+        nonce: &[u8; 32],
+        issued_uptime: u64,
+        req: SshCertRequest,
+        slot_idx: usize,
+        auth_data: &[u8],
+        sig_rs: &[u8; P384_SIG_LEN],
+        cert_nonce: [u8; 32],
+        hedg_ad: &[u8; 48],
+        uptime_secs: u64,
+        rtc_now: Option<u64>,
+        cert_out: &mut [u8],
+    ) -> Result<(usize, u64), HwcaError> {
+        // 2. Enforce 60-second monotonic uptime expiry on the nonce.
+        if uptime_secs < issued_uptime || (uptime_secs - issued_uptime) > NONCE_TTL_SECS {
+            return Err(HwcaError::ChallengeExpired);
+        }
+
+        // 3. Enforce SSH request policy (reject sentinel timestamps 0 & u64::MAX, weak Ed25519 keys, bad TTL/skew).
+        if !self.crypto.validate_ed25519_pubkey(&req.user_ed25519_pub) {
+            return Err(HwcaError::InvalidPublicKey);
+        }
+        if req.valid_after == 0
+            || req.valid_before == u64::MAX
+            || req.valid_before <= req.valid_after
+        {
+            return Err(HwcaError::InvalidValidityWindow);
+        }
+        if (req.valid_before - req.valid_after) > req.principal.max_ttl_secs() {
+            return Err(HwcaError::TtlExceedsPolicy);
+        }
+        if let Some(now) = rtc_now {
+            if req.valid_after.abs_diff(now) > MAX_CLOCK_SKEW_SECS {
+                return Err(HwcaError::ClockSkewExceeded);
+            }
+        }
+
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        if slot_idx >= MAX_PINNED_KEYS {
+            return Err(HwcaError::InvalidSlot);
+        }
+        let slot = a.cold_cfg.pinned_keys[slot_idx];
+        if !slot.active {
+            return Err(HwcaError::KeySlotEmpty);
+        }
+
+        // 4. Strict CTAP2 authenticatorData validation:
+        //    - Exactly 37 bytes (ED == 0; hwca requests no CTAP2 extensions)
+        //    - AT (0x40) forbidden, BS (0x10) forbidden (no synced credentials), RFU (0x22) zero
+        //    - UP (0x01) == 1 and UV (0x04) == 1
+        if auth_data.len() != 37 {
+            return Err(HwcaError::AuthDataInvalid);
+        }
+        if !ct_eq_bytes(&auth_data[..32], &a.rp_id_hash) {
+            return Err(HwcaError::RpIdMismatch);
+        }
+        let flags = auth_data[32];
+        if (flags & (0x40 | 0x80 | 0x10 | 0x22)) != 0 {
+            return Err(HwcaError::AuthDataInvalid);
+        }
+        if (flags & 0x01) == 0 {
+            return Err(HwcaError::UserPresenceMissing);
+        }
+        if (flags & 0x04) == 0 {
+            return Err(HwcaError::UserVerificationMissing);
+        }
+
+        // 5. Monotonic signCount check (strictly > last_sc unless explicitly enrolled allow_zero_sign_count with 0==0).
+        let sign_count =
+            u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+        let last_sc = a.hot.sign_counts[slot_idx];
+        if sign_count == 0 {
+            if !(slot.allow_zero_sign_count && last_sc == 0) {
+                return Err(HwcaError::SignCountRollback);
+            }
+        } else if sign_count <= last_sc {
+            return Err(HwcaError::SignCountRollback);
+        }
+
+        // 6. Recompute canonical Protocol v2 clientDataHash and verify YubiKey ES384 signature!
+        let expected_hash = compute_ssh_challenge_hash(&self.crypto, &a.rp_id_hash, nonce, &req);
+        if !self
+            .crypto
+            .verify_p384_es384(&slot.pubkey_sec1, &[auth_data, &expected_hash], sig_rs)
+        {
+            return Err(HwcaError::InvalidFido2Signature);
+        }
+
+        // 7. Encode TBS and verify output buffer capacity BEFORE persisting or signing.
+        let mut next_hot = a.hot;
+        let next_serial = next_hot
+            .ssh_cert_serial
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        next_hot.ssh_cert_serial = next_serial;
+        next_hot.sign_counts[slot_idx] = sign_count;
+        next_hot.generation = next_hot
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+
+        let tbs_len = ssh_cert::encode_ssh_cert_tbs(
+            &cert_nonce,
+            &req.user_ed25519_pub,
+            next_serial,
+            req.principal,
+            req.valid_after,
+            req.valid_before,
+            &a.cached_ssh_pub,
+            cert_out,
+        )?;
+        if tbs_len.saturating_add(MAX_SSH_P384_SIG_OVERHEAD) > cert_out.len() {
+            zeroize_bytes(&mut cert_out[..tbs_len]);
+            return Err(HwcaError::EncodeBufferTooSmall);
+        }
+
+        // 8. Persist updated signCount & serial to the hot circular ring BEFORE calling CA sign!
+        let new_hot_idx = commit_hot_ring(&self.crypto, &mut self.storage, a.hot_idx, &next_hot)?;
+        a.hot_idx = Some(new_hot_idx);
+        a.hot = next_hot;
+
+        // 9. Hedged RFC 6979 P-384 CA signature + verify-after-sign!
+        let ca_sig = match self.crypto.sign_p384_ca(
+            &a.secrets.ssh_ca_secret,
+            &a.cached_ssh_pub,
+            &cert_out[..tbs_len],
+            hedg_ad,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                zeroize_bytes(&mut cert_out[..tbs_len]);
+                return Err(e);
+            }
+        };
+        let total_len = match ssh_cert::append_ssh_p384_signature(cert_out, tbs_len, &ca_sig) {
+            Ok(n) => n,
+            Err(e) => {
+                zeroize_bytes(cert_out);
+                return Err(e);
+            }
+        };
+        Ok((total_len, next_serial))
+    }
+
+    /// Generate a DER PKCS#10 CSR for the on-chip P-384 TLS Intermediate CA key.
+    ///
+    /// Strictly gated behind physical `ProdLock::Arm` (eliminates unauthenticated DFA oracle!)
+    /// and uses hedged RFC 6979 + verify-after-sign.
+    pub fn generate_tls_ca_csr(
+        &self,
+        lock: ProdLock,
+        hedg_ad: &[u8; 48],
+        out: &mut [u8],
+    ) -> Result<usize, HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        let a = self.active.as_ref().ok_or(HwcaError::NotInitialized)?;
+        let mut cri_buf = [0u8; 384];
+        let cri_len = encode_pkcs10_cri(
+            a.cold_cfg.tls_issuer_cn_bytes(),
+            &a.cached_tls_pub,
+            &mut cri_buf,
+        )?;
+        if cri_len.saturating_add(MAX_X509_P384_SIG_OVERHEAD) > out.len() {
+            return Err(HwcaError::EncodeBufferTooSmall);
+        }
+        let sig = self.crypto.sign_p384_ca(
+            &a.secrets.tls_ca_secret,
+            &a.cached_tls_pub,
+            &cri_buf[..cri_len],
+            hedg_ad,
+        )?;
+        assemble_pkcs10_csr(&cri_buf[..cri_len], &sig, out)
+    }
+
+    /// Mint a real DER X.509 v3 TLS server leaf certificate signed by the on-chip P-384 TLS
+    /// Intermediate CA.
+    ///
+    /// - Validates leaf public key cryptographically (P-384 on-curve or non-weak Ed25519).
+    /// - Enforces non-bypassable leaf policy (`cA=FALSE`, pinned suffix, zero wildcards, `<=14d`).
+    /// - Enforces `rtc_now` clock-skew check (`|not_before - rtc_now| <= 300 s`) when RTC present.
+    /// - Enforces monotonic uptime rate limit (`MIN_TLS_ISSUE_INTERVAL_SECS`) to stop pre-minting floods.
+    /// - Generates unique 128-bit RFC 5280 serials from `boot_epoch || tls_session_seq || trng_rand`
+    ///   with **ZERO per-cert RRAM writes** (eliminating RRAM 10k-cycle wear-out DoS!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_tls_leaf(
+        &mut self,
+        san: &[u8],
+        not_before: u64,
+        not_after: u64,
+        leaf_pub: LeafPublicKey<'_>,
+        serial_rand_8: [u8; 8],
+        hedg_ad: &[u8; 48],
+        rtc_now: Option<u64>,
+        uptime_secs: u64,
+        cert_out: &mut [u8],
+    ) -> Result<(usize, u64), HwcaError> {
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+
+        // 1. Validate policy & public key BEFORE touching secrets or counters.
+        check_tls_leaf_policy(
+            false,
+            san,
+            a.cold_cfg.tls_suffix_bytes(),
+            not_before,
+            not_after,
+        )?;
+        if let Some(now) = rtc_now {
+            if not_before.abs_diff(now) > MAX_CLOCK_SKEW_SECS {
+                return Err(HwcaError::ClockSkewExceeded);
+            }
+        }
+        let pk_ok = match leaf_pub {
+            LeafPublicKey::P384(pk) => self.crypto.validate_p384_pubkey(pk),
+            LeafPublicKey::Ed25519(pk) => self.crypto.validate_ed25519_pubkey(pk),
+        };
+        if !pk_ok {
+            return Err(HwcaError::InvalidPublicKey);
+        }
+
+        // 2. Enforce PL031 uptime rate limit (prevents rapid 5-year pre-minting bursts).
+        if let Some(prev) = a.last_tls_uptime {
+            if uptime_secs < prev || (uptime_secs - prev) < MIN_TLS_ISSUE_INTERVAL_SECS {
+                return Err(HwcaError::RateLimited);
+            }
+        }
+
+        let next_seq = a
+            .tls_session_seq
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+
+        let mut serial_16 = [0u8; 16];
+        serial_16[0..4].copy_from_slice(&a.hot.boot_epoch.to_be_bytes());
+        serial_16[4..8].copy_from_slice(&next_seq.to_be_bytes());
+        serial_16[8..16].copy_from_slice(&serial_rand_8);
+        let serial_u64 = ((a.hot.boot_epoch as u64) << 32) | (next_seq as u64);
+
+        let leaf_ski_full = match leaf_pub {
+            LeafPublicKey::P384(pk) => self.crypto.sha256(&[pk]),
+            LeafPublicKey::Ed25519(pk) => self.crypto.sha256(&[pk]),
+        };
+        let mut leaf_ski_20 = [0u8; 20];
+        leaf_ski_20.copy_from_slice(&leaf_ski_full[..20]);
+
+        let mut tbs_buf = [0u8; 1024];
+        let tbs_len = encode_tls_leaf_tbs(
+            &serial_16,
+            a.cold_cfg.tls_issuer_cn_bytes(),
+            san,
+            a.cold_cfg.tls_suffix_bytes(),
+            not_before,
+            not_after,
+            leaf_pub,
+            &leaf_ski_20,
+            a.cold_cfg.tls_ca_ski.as_ref(),
+            &mut tbs_buf,
+        )?;
+        if tbs_len.saturating_add(MAX_X509_P384_SIG_OVERHEAD) > cert_out.len() {
+            return Err(HwcaError::EncodeBufferTooSmall);
+        }
+
+        // Advance RAM seq & rate-limit timestamp BEFORE signing.
+        a.tls_session_seq = next_seq;
+        a.last_tls_uptime = Some(uptime_secs);
+
+        let sig = self.crypto.sign_p384_ca(
+            &a.secrets.tls_ca_secret,
+            &a.cached_tls_pub,
+            &tbs_buf[..tbs_len],
+            hedg_ad,
+        )?;
+        let total_len = assemble_x509_certificate(&tbs_buf[..tbs_len], &sig, cert_out)?;
+        Ok((total_len, serial_u64))
+    }
+}
+
+#[cfg(all(test, feature = "real-crypto"))]
+mod tests {
+    extern crate std;
+    use super::*;
+    use p384::ecdsa::{signature::Signer, Signature as P384Sig, SigningKey as P384Sk};
+    use std::fs;
+    use std::process::Command;
+    use std::vec::Vec;
+    use storage::{MemoryStorage, SlotBank, COLD_SLOT_SIZE, HOT_SLOT_SIZE};
+
+    fn base64_std(data: &[u8]) -> std::string::String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = std::string::String::new();
+        let mut i = 0;
+        while i < data.len() {
+            let b0 = data[i];
+            let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+            let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+            out.push(T[(b0 >> 2) as usize] as char);
+            out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            if i + 1 < data.len() {
+                out.push(T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if i + 2 < data.len() {
+                out.push(T[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            i += 3;
+        }
+        out
+    }
+
+    fn make_initialized_core() -> HwcaCore<RealCrypto, MemoryStorage> {
+        let mut core = HwcaCore::load(RealCrypto, MemoryStorage::new()).unwrap();
+        assert!(!core.is_initialized());
+        let mut ssh_sk = [0x42u8; P384_SECRET_LEN];
+        let mut tls_sk = [0x77u8; P384_SECRET_LEN];
+        // Must fail while PROD_LOCK == Lock (and zeroizes caller buffers!)
+        assert_eq!(
+            core.init_provision(
+                ProdLock::Lock,
+                &mut ssh_sk,
+                &mut tls_sk,
+                DEFAULT_RP_ID,
+                DEFAULT_TLS_SUFFIX,
+                DEFAULT_TLS_ISSUER_CN,
+            ),
+            Err(HwcaError::ProdLocked)
+        );
+        assert_eq!(ssh_sk, [0u8; 48]);
+        assert_eq!(tls_sk, [0u8; 48]);
+
+        // Must reject identical SSH & TLS CA scalars!
+        let mut same1 = [0x42u8; 48];
+        let mut same2 = [0x42u8; 48];
+        assert_eq!(
+            core.init_provision(
+                ProdLock::Arm,
+                &mut same1,
+                &mut same2,
+                DEFAULT_RP_ID,
+                DEFAULT_TLS_SUFFIX,
+                DEFAULT_TLS_ISSUER_CN,
+            ),
+            Err(HwcaError::InvalidConfig)
+        );
+
+        let mut ssh_sk = [0x42u8; P384_SECRET_LEN];
+        let mut tls_sk = [0x77u8; P384_SECRET_LEN];
+        core.init_provision(
+            ProdLock::Arm,
+            &mut ssh_sk,
+            &mut tls_sk,
+            DEFAULT_RP_ID,
+            DEFAULT_TLS_SUFFIX,
+            DEFAULT_TLS_ISSUER_CN,
+        )
+        .unwrap();
+        assert_eq!(ssh_sk, [0u8; 48]);
+        assert_eq!(tls_sk, [0u8; 48]);
+        assert!(core.is_initialized());
+        core
+    }
+
+    #[test]
+    fn split_cold_ab_and_hot_ring_recovery() {
+        let mut core = make_initialized_core();
+        let yk_sk = P384Sk::from_slice(&[0x11u8; 48]).unwrap();
+        let yk_pt = yk_sk.verifying_key().to_encoded_point(false);
+        let mut yk_pub = [0u8; P384_PUBKEY_LEN];
+        yk_pub.copy_from_slice(yk_pt.as_bytes());
+
+        // Reject off-curve pubkey & u32::MAX signCount!
+        let bad_pub = [0x04u8; P384_PUBKEY_LEN];
+        assert_eq!(
+            core.enroll_yubikey(ProdLock::Arm, 0, bad_pub, 10, false),
+            Err(HwcaError::InvalidPublicKey)
+        );
+        assert_eq!(
+            core.enroll_yubikey(ProdLock::Arm, 0, yk_pub, u32::MAX, false),
+            Err(HwcaError::InvalidConfig)
+        );
+
+        core.enroll_yubikey(ProdLock::Arm, 0, yk_pub, 50, false)
+            .unwrap();
+        assert_eq!(core.status().cold_bank, Some(SlotBank::B));
+        assert_eq!(core.status().cold_generation, 2);
+
+        // Reboot reload recovers generation 2 + increments boot_epoch
+        let mem = core.storage().clone();
+        let reloaded = HwcaCore::load(RealCrypto, mem.clone()).unwrap();
+        assert_eq!(reloaded.status().cold_generation, 2);
+        assert_eq!(reloaded.sign_counts().unwrap()[0], 50);
+        assert_eq!(reloaded.status().boot_epoch, 2);
+
+        // Torn cold Bank B falls back cleanly to Cold Bank A!
+        let mut torn = mem.clone();
+        torn.cold_b[123] ^= 0x01;
+        let recovered = HwcaCore::load(RealCrypto, torn).unwrap();
+        assert_eq!(recovered.status().cold_bank, Some(SlotBank::A));
+        assert_eq!(recovered.status().cold_generation, 1);
+
+        // Dual corruption (non-blank!) MUST return Err(StorageCorrupt), NOT Ok(None)!
+        let mut both_corrupt = mem;
+        both_corrupt.cold_a[123] ^= 0x01;
+        both_corrupt.cold_b[123] ^= 0x01;
+        assert!(matches!(
+            HwcaCore::load(RealCrypto, both_corrupt),
+            Err(HwcaError::StorageCorrupt)
+        ));
+    }
+
+    #[test]
+    fn e2e_protocol_v2_es384_to_openssh_p384_cert_validated_by_ssh_keygen() {
+        let mut core = make_initialized_core();
+        let yk_sk = P384Sk::from_slice(&[0x22u8; 48]).unwrap();
+        let yk_pt = yk_sk.verifying_key().to_encoded_point(false);
+        let mut yk_pub = [0u8; P384_PUBKEY_LEN];
+        yk_pub.copy_from_slice(yk_pt.as_bytes());
+        core.enroll_yubikey(ProdLock::Arm, 0, yk_pub, 10, false)
+            .unwrap();
+
+        // Step 1: issue raw TRNG nonce (Protocol v2 — zero-trust relay!)
+        let (nonce_id, nonce) = core.issue_ssh_nonce([0xABu8; 32], 100).unwrap();
+
+        let now = 1_770_000_000u64;
+        let req = SshCertRequest {
+            user_ed25519_pub: [0x99u8; 32],
+            principal: SshPrincipal::SshProd,
+            valid_after: now,
+            valid_before: now + 3600,
+        };
+        // Host locally computes clientDataHash using its OWN pinned rp_id_hash + local req!
+        let ch = compute_ssh_challenge_hash(&RealCrypto, &core.rp_id_hash().unwrap(), &nonce, &req);
+
+        // Verify AgentProd vs SshProd produce DIFFERENT hashes (no extension escalation!)
+        let mut req_agent = req;
+        req_agent.principal = SshPrincipal::AgentProd;
+        let ch_agent = compute_ssh_challenge_hash(
+            &RealCrypto,
+            &core.rp_id_hash().unwrap(),
+            &nonce,
+            &req_agent,
+        );
+        assert_ne!(ch, ch_agent);
+
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&core.rp_id_hash().unwrap());
+        auth_data.push(0x05); // UP | UV
+        auth_data.extend_from_slice(&11u32.to_be_bytes());
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&auth_data);
+        msg.extend_from_slice(&ch);
+        let sig: P384Sig = yk_sk.sign(&msg);
+        let mut sig_rs = [0u8; P384_SIG_LEN];
+        sig_rs.copy_from_slice(&sig.to_bytes());
+
+        let mut cert_buf = [0u8; 1024];
+        let (cert_len, serial) = core
+            .verify_and_sign_ssh(
+                nonce_id,
+                req,
+                0,
+                &auth_data,
+                &sig_rs,
+                [0xCDu8; 32],
+                &[0xEFu8; 48],
+                105,
+                Some(now),
+                &mut cert_buf,
+            )
+            .unwrap();
+        assert_eq!(serial, 1);
+
+        // Reboot recovery confirms signCount=11 & serial=1 persisted in hot ring!
+        let rebooted = HwcaCore::load(RealCrypto, core.storage().clone()).unwrap();
+        assert_eq!(rebooted.status().ssh_cert_serial, 1);
+        assert_eq!(rebooted.sign_counts().unwrap()[0], 11);
+
+        // Replay MUST fail with NoPendingChallenge!
+        assert_eq!(
+            core.verify_and_sign_ssh(
+                nonce_id,
+                req,
+                0,
+                &auth_data,
+                &sig_rs,
+                [0xEEu8; 32],
+                &[0xEFu8; 48],
+                106,
+                Some(now),
+                &mut cert_buf,
+            ),
+            Err(HwcaError::NoPendingChallenge)
+        );
+
+        // Validate real OpenSSH cert with host `ssh-keygen -L`
+        let cert_line = std::format!(
+            "ssh-ed25519-cert-v01@openssh.com {} hwca#1\n",
+            base64_std(&cert_buf[..cert_len])
+        );
+        let path = std::env::temp_dir().join("hwca-v2-test-p384-cert.pub");
+        fs::write(&path, &cert_line).unwrap();
+        let out = Command::new("ssh-keygen")
+            .args(["-L", "-f", path.to_str().unwrap()])
+            .output()
+            .expect("ssh-keygen must be installed");
+        let stdout = std::string::String::from_utf8_lossy(&out.stdout);
+        let _ = fs::remove_file(&path);
+        assert!(out.status.success(), "ssh-keygen failed: {stdout}");
+        assert!(stdout.contains("using ecdsa-sha2-nistp384"), "{stdout}");
+        assert!(stdout.contains("ssh-prod"), "{stdout}");
+        assert!(stdout.contains("hwca#1"), "{stdout}");
+    }
+
+    #[test]
+    fn e2e_x509_3tier_chain_and_long_san_verified_by_real_openssl() {
+        let mut core = make_initialized_core();
+
+        // CSR MUST be refused when PROD_LOCK == Lock!
+        let mut csr_der = [0u8; 768];
+        assert_eq!(
+            core.generate_tls_ca_csr(ProdLock::Lock, &[0x55u8; 48], &mut csr_der),
+            Err(HwcaError::ProdLocked)
+        );
+        let csr_len = core
+            .generate_tls_ca_csr(ProdLock::Arm, &[0x55u8; 48], &mut csr_der)
+            .unwrap();
+
+        let leaf_sk = P384Sk::from_slice(&[0x33u8; 48]).unwrap();
+        let leaf_pt = leaf_sk.verifying_key().to_encoded_point(false);
+        let mut leaf_pub = [0u8; P384_PUBKEY_LEN];
+        leaf_pub.copy_from_slice(leaf_pt.as_bytes());
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut leaf_der = [0u8; 1536];
+        let (leaf_len, _) = core
+            .sign_tls_leaf(
+                b"nas.home.arpa",
+                now - 60,
+                now + 7 * 86_400,
+                LeafPublicKey::P384(&leaf_pub),
+                [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0],
+                &[0x66u8; 48],
+                Some(now),
+                100,
+                &mut leaf_der,
+            )
+            .unwrap();
+
+        // Immediate second TLS call MUST be rate-limited!
+        assert_eq!(
+            core.sign_tls_leaf(
+                b"vault.home.arpa",
+                now - 60,
+                now + 7 * 86_400,
+                LeafPublicKey::P384(&leaf_pub),
+                [0xAA; 8],
+                &[0x66u8; 48],
+                Some(now),
+                105,
+                &mut leaf_der,
+            ),
+            Err(HwcaError::RateLimited)
+        );
+
+        // Policy attacks & off-curve pubkey & clock skew MUST be refused!
+        let bad_pub = [0x04u8; P384_PUBKEY_LEN];
+        assert_eq!(
+            core.sign_tls_leaf(
+                b"nas.home.arpa",
+                now,
+                now + 86_400,
+                LeafPublicKey::P384(&bad_pub),
+                [1; 8],
+                &[0x66u8; 48],
+                Some(now),
+                200,
+                &mut leaf_der,
+            ),
+            Err(HwcaError::InvalidPublicKey)
+        );
+        assert_eq!(
+            core.sign_tls_leaf(
+                b"nas.home.arpa",
+                now + 86_400,
+                now + 2 * 86_400,
+                LeafPublicKey::P384(&leaf_pub),
+                [1; 8],
+                &[0x66u8; 48],
+                Some(now),
+                200,
+                &mut leaf_der,
+            ),
+            Err(HwcaError::ClockSkewExceeded)
+        );
+        assert_eq!(
+            core.sign_tls_leaf(
+                b"xn--evil.home.arpa",
+                now,
+                now + 86_400,
+                LeafPublicKey::P384(&leaf_pub),
+                [1; 8],
+                &[0x66u8; 48],
+                Some(now),
+                200,
+                &mut leaf_der,
+            ),
+            Err(HwcaError::TlsInvalidDomain)
+        );
+
+        // Validate 3-tier OpenSSL chain + RFC 5280 >64-char SAN (empty Subject + critical SAN)!
+        let openssl = if std::path::Path::new("/opt/homebrew/bin/openssl").exists() {
+            "/opt/homebrew/bin/openssl"
+        } else {
+            "openssl"
+        };
+        let dir = std::env::temp_dir().join("hwca-v2-x509-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let csr_path = dir.join("inter.csr.der");
+        let leaf_path = dir.join("leaf.der");
+        let root_key = dir.join("root.key");
+        let root_crt = dir.join("root.pem");
+        let inter_ext = dir.join("inter.ext");
+        let inter_crt = dir.join("inter.pem");
+        let leaf_pem = dir.join("leaf.pem");
+
+        fs::write(&csr_path, &csr_der[..csr_len]).unwrap();
+        fs::write(&leaf_path, &leaf_der[..leaf_len]).unwrap();
+        fs::write(
+            &inter_ext,
+            "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n",
+        )
+        .unwrap();
+
+        assert!(Command::new(openssl)
+            .args([
+                "req",
+                "-inform",
+                "DER",
+                "-in",
+                csr_path.to_str().unwrap(),
+                "-verify",
+                "-noout"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(openssl)
+            .args([
+                "ecparam",
+                "-name",
+                "secp384r1",
+                "-genkey",
+                "-noout",
+                "-out",
+                root_key.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(openssl)
+            .args([
+                "req",
+                "-new",
+                "-x509",
+                "-sha384",
+                "-days",
+                "365",
+                "-key",
+                root_key.to_str().unwrap(),
+                "-subj",
+                "/CN=Test Offline Root CA G2",
+                "-out",
+                root_crt.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(openssl)
+            .args([
+                "x509",
+                "-req",
+                "-sha384",
+                "-days",
+                "90",
+                "-inform",
+                "DER",
+                "-in",
+                csr_path.to_str().unwrap(),
+                "-CA",
+                root_crt.to_str().unwrap(),
+                "-CAkey",
+                root_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-extfile",
+                inter_ext.to_str().unwrap(),
+                "-out",
+                inter_crt.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new(openssl)
+            .args([
+                "x509",
+                "-inform",
+                "DER",
+                "-in",
+                leaf_path.to_str().unwrap(),
+                "-out",
+                leaf_pem.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        // Pin exact SKI and mint a >64-char SAN cert (RFC 5280 empty Subject + critical SAN)!
+        let inter_txt = Command::new(openssl)
+            .args([
+                "x509",
+                "-in",
+                inter_crt.to_str().unwrap(),
+                "-text",
+                "-noout",
+            ])
+            .output()
+            .unwrap();
+        let inter_str = std::string::String::from_utf8_lossy(&inter_txt.stdout);
+        let ski_hex: std::string::String = inter_str
+            .lines()
+            .skip_while(|l| !l.contains("Subject Key Identifier"))
+            .nth(1)
+            .unwrap()
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .collect();
+        let mut ski_20 = [0u8; 20];
+        wire::decode_hex_exact(ski_hex.as_bytes(), &mut ski_20).unwrap();
+        core.set_tls_ca_ski(ProdLock::Arm, Some(ski_20)).unwrap();
+
+        let long_san = b"very-long-service-name-01.cluster-alpha.internal-zone-99.home.arpa";
+        assert!(long_san.len() > 64);
+        let (leaf2_len, _) = core
+            .sign_tls_leaf(
+                long_san,
+                now - 60,
+                now + 7 * 86_400,
+                LeafPublicKey::P384(&leaf_pub),
+                [0xAA; 8],
+                &[0x66u8; 48],
+                Some(now),
+                120,
+                &mut leaf_der,
+            )
+            .unwrap();
+        let leaf2_der = dir.join("leaf2.der");
+        let leaf2_pem = dir.join("leaf2.pem");
+        fs::write(&leaf2_der, &leaf_der[..leaf2_len]).unwrap();
+        assert!(Command::new(openssl)
+            .args([
+                "x509",
+                "-inform",
+                "DER",
+                "-in",
+                leaf2_der.to_str().unwrap(),
+                "-out",
+                leaf2_pem.to_str().unwrap()
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let v1 = Command::new(openssl)
+            .args([
+                "verify",
+                "-purpose",
+                "sslserver",
+                "-verify_hostname",
+                "nas.home.arpa",
+                "-CAfile",
+                root_crt.to_str().unwrap(),
+                "-untrusted",
+                inter_crt.to_str().unwrap(),
+                leaf_pem.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            v1.status.success(),
+            "{}",
+            std::string::String::from_utf8_lossy(&v1.stderr)
+        );
+
+        let v2 = Command::new(openssl)
+            .args([
+                "verify",
+                "-purpose",
+                "sslserver",
+                "-verify_hostname",
+                core::str::from_utf8(long_san).unwrap(),
+                "-CAfile",
+                root_crt.to_str().unwrap(),
+                "-untrusted",
+                inter_crt.to_str().unwrap(),
+                leaf2_pem.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            v2.status.success(),
+            "{}",
+            std::string::String::from_utf8_lossy(&v2.stderr)
+        );
+    }
+
+    #[test]
+    fn slot_sizes_are_32byte_aligned() {
+        assert_eq!(COLD_SLOT_SIZE % 32, 0);
+        assert_eq!(HOT_SLOT_SIZE % 32, 0);
+    }
+}

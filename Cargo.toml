@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/hwca-core"]
+resolver = "2"
