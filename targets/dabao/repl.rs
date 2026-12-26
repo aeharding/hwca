@@ -8,7 +8,7 @@
 //! - Fixed static 1024-byte receive line buffer (zero heap allocation during RX/parsing).
 //! - Printable ASCII (`0x20..=0x7E`) allowlist only; control/non-ASCII bytes are dropped.
 //! - Overlong lines set an overflow latch and return `ERR LineTooLong` cleanly on EOL.
-//! - Eagerly initializes `DabaoHwca` at boot (`PB1` `PROD_LOCK`, PL031 RTC, RO-TRNG warmup,
+//! - Eagerly initializes `DabaoHwca` at boot (`PB1` `PROD_LOCK`, `ticktimer` uptime, RO-TRNG warmup,
 //!   Cold A/B + Hot Ring verification).
 //! - Processes strictly ONE command per main-loop iteration via `has_cmd()`.
 

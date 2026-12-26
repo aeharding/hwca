@@ -9,8 +9,11 @@
 //! - **Health-Tested RO-TRNG:** Baochip-1x ring-oscillator TRNG (`utra::trng`) with 50 ms warmup
 //!   + 32-word discard, bounded poll timeout, `SFR_BUF` guardband reads, continuous NIST SP 800-90B
 //!   Repetition Count & bit-balance checks, and chip `UUID` mixing through SHA-384.
-//! - **Hardware Monotonic Uptime:** Baochip-1x ARM PrimeCell PL031 1 Hz RTC (`0x4006_1000`) drives
+//! - **Hardware Monotonic Uptime:** Baochip-1x 64-bit crystal-locked `ticktimer` (`0xE001_B000`,
+//!   `CLOCKS_PER_TICK = (SYSTEM_CLOCK_FREQUENCY / 2) / 1000` = 1 ms/tick, divided by 1000) drives
 //!   60 s Protocol v2 SSH nonce expiry, 10 s TLS rate limiting, and 10 s cold-boot TLS cooldown.
+//!   (PL031 RTC is intentionally not used because Baochip-1x clocks it at 1/1024 s / ~760 Hz on
+//!   Dabao's internal LPO RC.)
 //! - **Bootloader Posture Enforcement:** Reads `BootWaitCoding` from Baochip-1x one-way counters.
 //!   Refuses SSH and TLS signing when `BootWaitCoding::Enable` unless `ProdLock::Arm` is asserted
 //!   (prevents a compromised USB host from power-cycling into `boot1` in production).
@@ -46,7 +49,6 @@ use bao1x_api::{BootWaitCoding, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort
 use bao1x_hal::acram::{OneWayCounter, SlotManager};
 use bao1x_hal::iox::Iox;
 use bao1x_hal::rram::Reram;
-use bao1x_hal::rtc;
 use bao1x_hal::sce::trng::{Analog, Config, EntropySource, Status};
 use base64::{engine::general_purpose, Engine as _};
 use digest::Digest;
@@ -437,31 +439,41 @@ impl Bao1xTrng {
     }
 }
 
-/// Hardware 1 Hz monotonic uptime counter backed by Baochip-1x PL031 RTC (`0x4006_1000`).
-struct Pl031Uptime {
-    last_raw: u32,
-    accum: u64,
-}
+/// Hardware 1 Hz monotonic uptime counter backed by Baochip-1x 64-bit `ticktimer` (`0xE001_B000`).
+///
+/// Clocked from crystal-stabilized `SYSTEM_CLOCK_FREQUENCY / 2` (350 MHz on Dabao) with
+/// `CLOCKS_PER_TICK = 350_000` (1 ms/tick, identical to `xous-ticktimer`). PL031 RTC is NOT used
+/// because Baochip-1x clocks PL031 at 1/1024 s (~760 Hz on Dabao's uncalibrated internal LPO RC).
+struct TickTimerUptime;
 
-impl Pl031Uptime {
+impl TickTimerUptime {
     fn new() -> Self {
-        let mut csr = CSR::new(rtc::HW_RTC_BASE as *mut u32);
-        csr.wo(rtc::LR, 0);
-        csr.wfo(rtc::CR_EN, 1);
-        let raw = csr.r(rtc::DR);
-        Self {
-            last_raw: raw,
-            accum: 0,
+        let mut csr = CSR::new(utra::ticktimer::HW_TICKTIMER_BASE as *mut u32);
+        csr.wfo(utra::ticktimer::EV_ENABLE_ALARM, 0);
+        csr.wfo(utra::ticktimer::EV_PENDING_ALARM, 1);
+        csr.wo(
+            utra::ticktimer::CLOCKS_PER_TICK,
+            (crate::platform::SYSTEM_CLOCK_FREQUENCY / 2) / 1_000,
+        );
+        csr.wfo(utra::ticktimer::CONTROL_RESET, 1);
+        csr.wo(utra::ticktimer::CONTROL, 0);
+        Self
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        let csr = CSR::new(utra::ticktimer::HW_TICKTIMER_BASE as *mut u32);
+        loop {
+            let hi1 = csr.r(utra::ticktimer::TIME1) as u64;
+            let lo = csr.r(utra::ticktimer::TIME0) as u64;
+            let hi2 = csr.r(utra::ticktimer::TIME1) as u64;
+            if hi1 == hi2 {
+                return (hi1 << 32) | lo;
+            }
         }
     }
 
     fn uptime_secs(&mut self) -> u64 {
-        let csr = CSR::new(rtc::HW_RTC_BASE as *mut u32);
-        let raw = csr.r(rtc::DR);
-        let delta = raw.wrapping_sub(self.last_raw) as u64;
-        self.last_raw = raw;
-        self.accum = self.accum.saturating_add(delta);
-        self.accum
+        self.elapsed_ms() / 1_000
     }
 }
 
@@ -492,7 +504,7 @@ fn wipe_ram_and_hw_reset() -> ! {
 
 pub struct DabaoHwca {
     trng: Bao1xTrng,
-    uptime: Pl031Uptime,
+    uptime: TickTimerUptime,
     iox: Iox,
     core: Option<HwcaCore<Bao1xCrypto, Bao1xRramStorage>>,
     storage_corrupt: bool,
@@ -502,7 +514,7 @@ pub struct DabaoHwca {
 impl DabaoHwca {
     pub fn new() -> Self {
         let trng = Bao1xTrng::new();
-        let uptime = Pl031Uptime::new();
+        let uptime = TickTimerUptime::new();
         let iox = Iox::new(utra::iox::HW_IOX_BASE as *mut u32);
 
         Self::configure_prod_lock_pin(&iox);

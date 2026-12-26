@@ -285,9 +285,14 @@ def write_private_file(path: Path, text: str) -> None:
 
 
 def hwca_cmd(
-    sock: socket.socket, line: str, wait_prefix: str = "", max_time: float = 12.0
+    sock: socket.socket,
+    line: str,
+    wait_prefix: str | tuple[str, ...] = "",
+    max_time: float = 12.0,
 ) -> list[str]:
     validate_printable_ascii(line, "wire-command", max_len=1020)
+    prefixes = (wait_prefix,) if isinstance(wait_prefix, str) else wait_prefix
+    prefixes = tuple(p for p in prefixes if p)
     raw = (line + "\r").encode("ascii")
     for off in range(0, len(raw), 48):
         sock.sendall(raw[off : off + 48])
@@ -304,10 +309,10 @@ def hwca_cmd(
                 break
             buf.extend(chunk)
             text = buf.decode("utf-8", errors="replace")
-            if wait_prefix and (wait_prefix in text or "ERR " in text):
+            if prefixes and (any(p in text for p in prefixes) or "ERR " in text):
                 got = True
         except socket.timeout:
-            if got or (not wait_prefix and buf):
+            if got or (not prefixes and buf):
                 break
     lines = [
         ln.strip()
@@ -395,7 +400,11 @@ def main() -> None:
 
     with connect(args.host, args.port) as sock:
         if args.cmd == "info":
-            res = hwca_cmd(sock, "hwca-info", wait_prefix="PINNED_KEYS")
+            res = hwca_cmd(
+                sock,
+                "hwca-info",
+                wait_prefix=("PINNED_KEYS", "STATE UNINITIALIZED", "STATE CORRUPT"),
+            )
             if not res:
                 sys.exit("No response from hwca-info")
             print("\n".join(res))

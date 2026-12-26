@@ -69,6 +69,14 @@ def patch_cargo_toml(cargo_toml: Path, hwca_core_dir: Path, carrier_v16: bool) -
         else 'board-dabao = ["bao1x-hal/board-dabao"]'
     )
     text = re.sub(r"^board-dabao\s*=\s*\[.*\]$", board_dabao_line, text, flags=re.MULTILINE)
+
+    # Enable optional `base64` and `sha2` crates under the `bao1x` feature (used by `hsm.rs`).
+    if '"base64",\n    "sha2",' not in text:
+        text = text.replace(
+            '    "digest",\n    "sha2-bao1x",',
+            '    "digest",\n    "sha2-bao1x",\n    "base64",\n    "sha2",',
+            1,
+        )
     cargo_toml.write_text(text, encoding="utf-8")
 
 
@@ -335,6 +343,16 @@ pub fn irq_setup() {""",
         "let _ = Some(self.csr.r(utra::trng::SFR_SR));",
         "let _ = Some(self.csr.r(utra::trng::SFR_BUF)); // hwca: fixed guardband SFR_BUF read",
     )
+
+    # 9. Skip unused xous-elf std toolchain check during baremetal builds.
+    xtask_builder = xous_dir / "xtask/src/builder.rs"
+    if xtask_builder.is_file():
+        patch_once(
+            xtask_builder,
+            "if !self.baremetal {\n            crate::utils::ensure_compiler",
+            "        crate::utils::ensure_compiler(&self.target.as_deref(), false, false)?;",
+            "        if !self.baremetal {\n            crate::utils::ensure_compiler(&self.target.as_deref(), false, false)?;\n        }",
+        )
 
     print(
         f"[patch_xous_baremetal] Applied hardened hwca overlay to {xous_dir} "

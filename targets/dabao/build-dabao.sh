@@ -40,7 +40,7 @@ python3 "${HWCA_ROOT}/targets/dabao/patch_xous_baremetal.py" "${PATCH_ARGS[@]}"
 
 (
   cd "${XOUS_CORE_DIR}"
-  cargo xtask bao1x-baremetal-dabao
+  CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo xtask bao1x-baremetal-dabao
 )
 
 ELF="${XOUS_CORE_DIR}/target/riscv32imac-unknown-none-elf/release/baremetal"
