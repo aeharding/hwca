@@ -32,7 +32,9 @@ def patch_once(path: Path, marker: str, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
-def patch_cargo_toml(cargo_toml: Path, hwca_core_dir: Path, carrier_v16: bool) -> None:
+def patch_cargo_toml(
+    cargo_toml: Path, hwca_core_dir: Path, carrier_v16: bool, collateral_wrap: bool
+) -> None:
     text = cargo_toml.read_text(encoding="utf-8")
     core_line = f'hwca-core = {{ path = "{hwca_core_dir}" }}'
     zeroize_line = 'zeroize = { version = "1.8", default-features = false }'
@@ -62,12 +64,19 @@ def patch_cargo_toml(cargo_toml: Path, hwca_core_dir: Path, carrier_v16: bool) -
             "carrier-v16 = []\nverilator-only = []",
             1,
         )
+    if "collateral-wrap = []" not in text:
+        text = text.replace(
+            "verilator-only = []",
+            "collateral-wrap = []\nverilator-only = []",
+            1,
+        )
 
-    board_dabao_line = (
-        'board-dabao = ["bao1x-hal/board-dabao", "carrier-v16"]'
-        if carrier_v16
-        else 'board-dabao = ["bao1x-hal/board-dabao"]'
-    )
+    dabao_feats = ['"bao1x-hal/board-dabao"']
+    if carrier_v16:
+        dabao_feats.append('"carrier-v16"')
+    if collateral_wrap:
+        dabao_feats.append('"collateral-wrap"')
+    board_dabao_line = f'board-dabao = [{", ".join(dabao_feats)}]'
     text = re.sub(r"^board-dabao\s*=\s*\[.*\]$", board_dabao_line, text, flags=re.MULTILINE)
 
     # Enable optional `base64` and `sha2` crates under the `bao1x` feature (used by `hsm.rs`).
@@ -85,6 +94,11 @@ def main() -> None:
     ap.add_argument("--hwca-root", type=Path, required=True)
     ap.add_argument("--xous-dir", type=Path, required=True)
     ap.add_argument("--carrier-v16", action="store_true")
+    ap.add_argument(
+        "--collateral-wrap",
+        action="store_true",
+        help="Encrypt Cold A/B CA keys at rest under hardware COLLATERAL_SECRET (requires custom thirdparty boot1)",
+    )
     args = ap.parse_args()
 
     hwca_root = args.hwca_root.resolve()
@@ -98,7 +112,12 @@ def main() -> None:
     shutil.copy2(hwca_root / "targets/dabao/repl.rs", bm_dir / "src/repl.rs")
 
     # 2. Wire Cargo.toml.
-    patch_cargo_toml(bm_dir / "Cargo.toml", hwca_root / "crates/hwca-core", args.carrier_v16)
+    patch_cargo_toml(
+        bm_dir / "Cargo.toml",
+        hwca_root / "crates/hwca-core",
+        args.carrier_v16,
+        args.collateral_wrap,
+    )
 
     # 3. 16-byte RV32 psABI stack alignment in asm.rs.
     asm_rs = bm_dir / "src/asm.rs"

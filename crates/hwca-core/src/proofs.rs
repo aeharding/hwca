@@ -1,10 +1,14 @@
-//! AWS Kani bounded model-checking proofs for `hwca-core` v0.3 (26 fast, high-coverage harnesses).
+//! AWS Kani bounded model-checking proofs for `hwca-core` v0.4 (30 fast, high-coverage harnesses).
 //!
 //! Run in parallel across CPU cores:
-//! `cargo kani -p hwca-core --no-default-features -j`
+//! `cargo kani -p hwca-core --no-default-features -j --output-format terse`
 
 use core::cell::Cell;
 
+use crate::envelope::{
+    hmac_sha384, open_cold_envelope, open_envelope, seal_cold_envelope, seal_envelope,
+    COLD_ENVELOPE_SIZE, COLLATERAL_KEY_LEN, ENVELOPE_NONCE_LEN,
+};
 use crate::ssh_cert::{append_ssh_p384_signature, encode_ssh_cert_tbs};
 use crate::storage::{
     commit_cold_ab, commit_hot_ring, decode_cold_slot, decode_hot_slot, encode_cold_slot,
@@ -115,12 +119,18 @@ impl CryptoBackend for SymbolicCrypto {
     }
 
     fn sha384(&self, chunks: &[&[u8]]) -> [u8; 48] {
+        // Fast flat rotation-mixed symbolic hash (zero multiplication, minimal CBMC variables,
+        // prevents nested HMAC key cancellation while distinguishing chunk boundaries & lengths).
         let mut acc0 = 0x5A5A_5A5A_5A5A_5A5Au64;
         let mut acc1 = 0xA5A5_A5A5_A5A5_A5A5u64;
+        let mut cidx = 0u64;
         for c in chunks {
             let b = *c;
+            let len = b.len();
+            acc0 = acc0.rotate_left(5) ^ (len as u64) ^ cidx;
+            acc1 = acc1.rotate_left(9) ^ ((len as u64) << 17) ^ cidx.rotate_left(31);
             let mut off = 0usize;
-            while off < 1024 && off + 32 <= b.len() {
+            while off < 1024 && off + 32 <= len {
                 let w0 = u64::from_le_bytes([
                     b[off],
                     b[off + 1],
@@ -161,13 +171,12 @@ impl CryptoBackend for SymbolicCrypto {
                     b[off + 30],
                     b[off + 31],
                 ]);
-                acc0 ^= w0 ^ w2 ^ (off as u64);
-                acc1 ^= w1 ^ w3 ^ ((off as u64).wrapping_add(8));
+                acc0 = acc0.rotate_left(7) ^ w0 ^ w2.rotate_left(13);
+                acc1 = acc1.rotate_left(11) ^ w1 ^ w3.rotate_left(19);
                 off += 32;
             }
-            let mut parity = false;
             let mut q = 0usize;
-            while q < 4 && off + 8 <= b.len() {
+            while q < 4 && off + 8 <= len {
                 let w = u64::from_le_bytes([
                     b[off],
                     b[off + 1],
@@ -178,35 +187,37 @@ impl CryptoBackend for SymbolicCrypto {
                     b[off + 6],
                     b[off + 7],
                 ]);
-                if parity {
-                    acc1 ^= w ^ (off as u64);
+                if (q & 1) == 0 {
+                    acc0 = acc0.rotate_left(7) ^ w;
                 } else {
-                    acc0 ^= w ^ (off as u64);
+                    acc1 = acc1.rotate_left(11) ^ w;
                 }
-                parity = !parity;
                 off += 8;
                 q += 1;
             }
             let mut rem = 0usize;
-            while rem < 8 && off < b.len() {
+            while rem < 8 && off < len {
                 let v = (b[off] as u64) << ((off & 7) * 8);
-                if parity {
-                    acc1 ^= v;
-                } else {
+                if (rem & 1) == 0 {
                     acc0 ^= v;
+                } else {
+                    acc1 ^= v;
                 }
-                parity = !parity;
                 off += 1;
                 rem += 1;
             }
+            cidx = cidx.wrapping_add(1);
         }
+        // Cross-lane rotated finalizer breaks linearity across nested HMAC calls.
+        let h0 = acc0.rotate_left(17) ^ acc1;
+        let h1 = acc1.rotate_left(29) ^ acc0;
         let mut out = [0u8; 48];
-        out[0..8].copy_from_slice(&acc0.to_le_bytes());
-        out[8..16].copy_from_slice(&acc1.to_le_bytes());
-        out[16..24].copy_from_slice(&(acc0 ^ 0x1111_2222_3333_4444).to_le_bytes());
-        out[24..32].copy_from_slice(&(acc1 ^ 0x5555_6666_7777_8888).to_le_bytes());
-        out[32..40].copy_from_slice(&(acc0 ^ 0x9999_AAAA_BBBB_CCCC).to_le_bytes());
-        out[40..48].copy_from_slice(&(acc1 ^ 0xDDDD_EEEE_FFFF_0001).to_le_bytes());
+        out[0..8].copy_from_slice(&h0.to_le_bytes());
+        out[8..16].copy_from_slice(&h1.to_le_bytes());
+        out[16..24].copy_from_slice(&(h0.rotate_left(7) ^ 0x1111_2222_3333_4444).to_le_bytes());
+        out[24..32].copy_from_slice(&(h1.rotate_left(13) ^ 0x5555_6666_7777_8888).to_le_bytes());
+        out[32..40].copy_from_slice(&(h0.rotate_left(23) ^ 0x9999_AAAA_BBBB_CCCC).to_le_bytes());
+        out[40..48].copy_from_slice(&(h1.rotate_left(31) ^ 0xDDDD_EEEE_FFFF_0001).to_le_bytes());
         out
     }
 
@@ -1359,4 +1370,259 @@ fn proof_webauthn_agent_scope_gate() {
         &mut cert_out,
     );
     assert_eq!(res.is_ok(), slot_is_webauthn);
+}
+
+/// Proof 17a: `seal_envelope` / `open_envelope` roundtrips cleanly for BOTH banks with fully
+/// symbolic 64-byte plaintext spanning the exact full-block (48 B) + truncated final-block (16 B)
+/// CTR boundary (`64 % 48 == 1024 % 48 == 16`), symbolic key & nonce bytes, plus exercises
+/// `hmac_sha384` long-key (>128 B) hashing and `>4` chunk rejection.
+#[kani::proof]
+fn proof_cold_envelope_roundtrip() {
+    const PT: usize = 64;
+    const ENV: usize = 8 + ENVELOPE_NONCE_LEN + PT + 32; // 128 B
+    let crypto = SymbolicCrypto::new(true, true);
+    let bank = if kani::any() {
+        SlotBank::A
+    } else {
+        SlotBank::B
+    };
+
+    let mut key = [0x12u8; COLLATERAL_KEY_LEN];
+    key[0] = 0x34;
+    key[95] = kani::any();
+    let mut nonce = [0x56u8; ENVELOPE_NONCE_LEN];
+    nonce[0] = 0x78;
+    nonce[23] = kani::any();
+
+    let pt: [u8; PT] = kani::any();
+    let mut env = [0u8; ENV];
+    assert!(seal_envelope::<PT, ENV, _>(&crypto, &key, bank, &nonce, &pt, &mut env).is_ok());
+
+    let mut out = [0xFFu8; PT];
+    assert!(open_envelope::<PT, ENV, _>(&crypto, &key, bank, &env, &mut out).is_ok());
+    let check_idx: usize = kani::any();
+    kani::assume(check_idx < PT);
+    assert_eq!(out[check_idx], pt[check_idx]);
+
+    // Also cover `hmac_sha384` key > block-size (131 B) and >4 chunk rejection.
+    let long_key = [0xAAu8; 131];
+    assert!(hmac_sha384(&crypto, &long_key, &[b"msg"]).is_ok());
+    assert_eq!(
+        hmac_sha384(&crypto, &key, &[b"1", b"2", b"3", b"4", b"5"]),
+        Err(HwcaError::BadWireCommand)
+    );
+}
+
+/// Proof 17b: Blank/uniform wrapping keys (`0x00`/`0xFF`/`0x03`) or blank nonces (both on full-size
+/// `seal_cold_envelope`/`open_cold_envelope` AND embedded blank nonce on `open_envelope`) fail
+/// closed and zero output buffers.
+#[kani::proof]
+fn proof_cold_envelope_blank_guard() {
+    const PT: usize = 64;
+    const ENV: usize = 8 + ENVELOPE_NONCE_LEN + PT + 32;
+    let crypto = SymbolicCrypto::new(true, true);
+    let bank = if kani::any() {
+        SlotBank::A
+    } else {
+        SlotBank::B
+    };
+    let mut good_key = [0x12u8; COLLATERAL_KEY_LEN];
+    good_key[0] = 0x34;
+    let mut good_nonce = [0x56u8; ENVELOPE_NONCE_LEN];
+    good_nonce[0] = 0x78;
+    let pt_full = [0xA5u8; COLD_SLOT_SIZE];
+
+    for blank_byte in [0x00u8, 0xFFu8, 0x03u8] {
+        let blank_key = [blank_byte; COLLATERAL_KEY_LEN];
+        let blank_nonce = [blank_byte; ENVELOPE_NONCE_LEN];
+
+        let mut env_full = [0xEEu8; COLD_ENVELOPE_SIZE];
+        assert_eq!(
+            seal_cold_envelope(
+                &crypto,
+                &blank_key,
+                bank,
+                &good_nonce,
+                &pt_full,
+                &mut env_full
+            ),
+            Err(HwcaError::StorageIoError)
+        );
+        assert_eq!(env_full[0], 0);
+        assert_eq!(env_full[COLD_ENVELOPE_SIZE - 1], 0);
+
+        env_full.fill(0xEE);
+        assert_eq!(
+            seal_cold_envelope(
+                &crypto,
+                &good_key,
+                bank,
+                &blank_nonce,
+                &pt_full,
+                &mut env_full
+            ),
+            Err(HwcaError::StorageIoError)
+        );
+        assert_eq!(env_full[0], 0);
+        assert_eq!(env_full[COLD_ENVELOPE_SIZE - 1], 0);
+
+        // Blank key on full-size open_cold_envelope -> StorageIoError (e.g. wiped COLLATERAL_SECRET).
+        let fake_full = [0x42u8; COLD_ENVELOPE_SIZE];
+        let mut out_full = [0xAAu8; COLD_SLOT_SIZE];
+        assert_eq!(
+            open_cold_envelope(&crypto, &blank_key, bank, &fake_full, &mut out_full),
+            Err(HwcaError::StorageIoError)
+        );
+        assert_eq!(out_full[0], 0);
+        assert_eq!(out_full[COLD_SLOT_SIZE - 1], 0);
+
+        // Blank nonce embedded in envelope on open_envelope -> StorageCorrupt & zeroed output.
+        let mut fake_env = [0x42u8; ENV];
+        fake_env[0..8].copy_from_slice(b"HWCAW001");
+        fake_env[8..32].copy_from_slice(&blank_nonce);
+        let mut out = [0xAAu8; PT];
+        assert_eq!(
+            open_envelope::<PT, ENV, _>(&crypto, &good_key, bank, &fake_env, &mut out),
+            Err(HwcaError::StorageCorrupt)
+        );
+        assert_eq!(out[0], 0);
+        assert_eq!(out[PT - 1], 0);
+    }
+}
+
+/// Proof 17c: Bank swap, wrong wrapping key (any byte/bit), or ANY single-bit flip at ANY offset
+/// across the entire envelope (`magic || nonce || ciphertext || tag`) is rejected fail-closed and
+/// leaves EVERY plaintext byte zeroed.
+#[kani::proof]
+fn proof_cold_envelope_tamper_and_bank_binding() {
+    const PT: usize = 64;
+    const ENV: usize = 8 + ENVELOPE_NONCE_LEN + PT + 32; // 128 B
+    let crypto = SymbolicCrypto::new(true, true);
+    let mut key = [0x11u8; COLLATERAL_KEY_LEN];
+    key[0] = 0x22;
+    let mut nonce = [0x33u8; ENVELOPE_NONCE_LEN];
+    nonce[0] = 0x44;
+    let pt = [0x7Au8; PT];
+
+    let mut env = [0u8; ENV];
+    seal_envelope::<PT, ENV, _>(&crypto, &key, SlotBank::A, &nonce, &pt, &mut env).unwrap();
+
+    let mut open_key = key;
+    let mut open_bank = SlotBank::A;
+    let mut tampered = env;
+    let shift: u8 = kani::any();
+    kani::assume(shift < 8);
+    let bit: u8 = 1u8 << shift;
+    let mode: u8 = kani::any();
+    kani::assume(mode < 3);
+    match mode {
+        0 => open_bank = SlotBank::B, // bank-swap replay
+        1 => {
+            let kpos: usize = kani::any();
+            kani::assume(kpos < COLLATERAL_KEY_LEN);
+            open_key[kpos] ^= bit; // wrong/regenerated key at ANY byte
+        }
+        _ => {
+            let pos: usize = kani::any();
+            kani::assume(pos < ENV);
+            tampered[pos] ^= bit; // bit flip at ANY byte across magic, nonce, ciphertext, or tag
+        }
+    }
+
+    let mut out = [0xCCu8; PT];
+    assert_eq!(
+        open_envelope::<PT, ENV, _>(&crypto, &open_key, open_bank, &tampered, &mut out),
+        Err(HwcaError::StorageCorrupt)
+    );
+    let check_idx: usize = kani::any();
+    kani::assume(check_idx < PT);
+    assert_eq!(out[check_idx], 0);
+}
+
+/// Proof 17d: Cold A/B failover when an encrypted StorageBackend returns `Err(StorageCorrupt)`
+/// on a torn/tampered bank, propagates `Err(StorageIoError)` fail-closed, and never misclassifies
+/// a corrupt bank + blank sibling as factory-blank.
+#[kani::proof]
+fn proof_cold_ab_envelope_corrupt_failover() {
+    struct EnvelopeSimStorage {
+        inner: MemoryStorage,
+        bank_a_err: Option<HwcaError>,
+        bank_b_err: Option<HwcaError>,
+    }
+    impl crate::storage::StorageBackend for EnvelopeSimStorage {
+        fn read_cold(
+            &self,
+            bank: SlotBank,
+            out: &mut [u8; COLD_SLOT_SIZE],
+        ) -> Result<(), HwcaError> {
+            let err = match bank {
+                SlotBank::A => self.bank_a_err,
+                SlotBank::B => self.bank_b_err,
+            };
+            if let Some(e) = err {
+                out.fill(0);
+                return Err(e);
+            }
+            self.inner.read_cold(bank, out)
+        }
+        fn write_cold(
+            &mut self,
+            bank: SlotBank,
+            data: &[u8; COLD_SLOT_SIZE],
+        ) -> Result<(), HwcaError> {
+            self.inner.write_cold(bank, data)
+        }
+        fn read_hot(&self, idx: usize, out: &mut [u8; HOT_SLOT_SIZE]) -> Result<(), HwcaError> {
+            self.inner.read_hot(idx, out)
+        }
+        fn write_hot(&mut self, idx: usize, data: &[u8; HOT_SLOT_SIZE]) -> Result<(), HwcaError> {
+            self.inner.write_hot(idx, data)
+        }
+    }
+
+    let crypto = SymbolicCrypto::new(true, true);
+    let case: u8 = kani::any();
+    kani::assume(case < 3);
+
+    match case {
+        0 => {
+            // Bank A valid + Bank B torn encrypted envelope (Err(StorageCorrupt)) -> recovers Bank A!
+            let sec = CaSecrets::new([0x11u8; P384_SECRET_LEN], [0x22u8; P384_SECRET_LEN]);
+            let cfg = sample_cold_cfg();
+            let mut mem = MemoryStorage::new();
+            commit_cold_ab(&crypto, &mut mem, None, &sec, &cfg).unwrap();
+            let st_failover = EnvelopeSimStorage {
+                inner: mem,
+                bank_a_err: None,
+                bank_b_err: Some(HwcaError::StorageCorrupt),
+            };
+            let loaded = load_cold_ab(&crypto, &st_failover).unwrap().unwrap();
+            assert_eq!(loaded.0, SlotBank::A);
+            assert_eq!(loaded.2.generation, cfg.generation);
+        }
+        1 => {
+            // Bank A corrupt envelope (zeros `raw_a`!) + Bank B blank -> MUST return StorageCorrupt, NOT Ok(None)!
+            let st_corrupt_blank = EnvelopeSimStorage {
+                inner: MemoryStorage::new(),
+                bank_a_err: Some(HwcaError::StorageCorrupt),
+                bank_b_err: None,
+            };
+            assert_eq!(
+                load_cold_ab(&crypto, &st_corrupt_blank).err(),
+                Some(HwcaError::StorageCorrupt)
+            );
+        }
+        _ => {
+            // Hard I/O / missing COLLATERAL_SECRET -> propagates StorageIoError immediately!
+            let st_io = EnvelopeSimStorage {
+                inner: MemoryStorage::new(),
+                bank_a_err: None,
+                bank_b_err: Some(HwcaError::StorageIoError),
+            };
+            assert_eq!(
+                load_cold_ab(&crypto, &st_io).err(),
+                Some(HwcaError::StorageIoError)
+            );
+        }
+    }
 }

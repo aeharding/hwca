@@ -1,6 +1,6 @@
 #![deny(unsafe_code)]
 
-//! Baochip Dabao (`Baochip-1x` RISC-V) hardened target glue for `hwca-core` v0.3.0.
+//! Baochip Dabao (`Baochip-1x` RISC-V) hardened target glue for `hwca-core` v0.4.0.
 //!
 //! Hardware primitives wired to the Kani-verified `#![no_std]` / `#![forbid(unsafe_code)]` core:
 //! - **Crypto:** Delegates directly to `hwca_core::RealCrypto` (pure-Rust P-384 + SHA-384 +
@@ -45,14 +45,30 @@
 compile_error!("hwca production firmware forbids debug, selftest, redteam, or verilator features");
 
 use alloc::string::String;
-use bao1x_api::{BootWaitCoding, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue, UUID};
+#[cfg(feature = "collateral-wrap")]
+use bao1x_api::offsets::PartitionAccess;
+#[cfg(feature = "collateral-wrap")]
+use bao1x_api::COLLATERAL_SECRET;
+use bao1x_api::{
+    BootWaitCoding, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue, COLLATERAL_PUBLIC,
+    OEM_MODE, UUID,
+};
+#[cfg(feature = "collateral-wrap")]
+use bao1x_hal::acram::AccessSettings;
 use bao1x_hal::acram::{OneWayCounter, SlotManager};
 use bao1x_hal::iox::Iox;
 use bao1x_hal::rram::Reram;
 use bao1x_hal::sce::trng::{Analog, Config, EntropySource, Status};
 use base64::{engine::general_purpose, Engine as _};
 use digest::Digest;
+#[cfg(feature = "collateral-wrap")]
+use hwca_core::envelope::{
+    open_cold_envelope, seal_cold_envelope, COLD_ENVELOPE_SIZE, COLLATERAL_KEY_LEN,
+    ENVELOPE_NONCE_LEN,
+};
 use hwca_core::ssh_cert::encode_p384_pubkey_blob;
+#[cfg(feature = "collateral-wrap")]
+use hwca_core::storage::{is_blank_bytes, ERASE_BYTE};
 use hwca_core::storage::{
     SlotBank, StorageBackend, COLD_SLOT_SIZE, HOT_RING_SLOTS, HOT_SLOT_SIZE,
 };
@@ -162,14 +178,171 @@ impl CryptoBackend for Bao1xCrypto {
     }
 }
 
+/// Read one raw 32-bit RO-TRNG word with `BUFREADY` polling before EVERY `SFR_BUF` read
+/// (including both guardband discard words, avoiding stale-FIFO reads on Baochip-1x).
+fn read_trng_raw_word_checked(csr: &CSR<u32>) -> Result<u32, HwcaError> {
+    let mut iters = 0u32;
+    while (csr.r(utra::trng::SFR_SR) & Status::BUFREADY.bits()) == 0 {
+        iters += 1;
+        if iters >= MAX_TRNG_POLL_ITERS {
+            return Err(HwcaError::CaSignFailed);
+        }
+        core::hint::spin_loop();
+    }
+    let word = csr.r(utra::trng::SFR_BUF);
+    for _ in 0..2 {
+        let mut g = 0u32;
+        while (csr.r(utra::trng::SFR_SR) & Status::BUFREADY.bits()) == 0 {
+            g += 1;
+            if g >= MAX_TRNG_POLL_ITERS {
+                return Err(HwcaError::CaSignFailed);
+            }
+            core::hint::spin_loop();
+        }
+        let _ = csr.r(utra::trng::SFR_BUF);
+    }
+    Ok(word)
+}
+
 /// Baochip-1x internal RRAM driver for Cold A/B banks and the 16-slot Hot Circular Ring.
+///
+/// When built with `--features collateral-wrap`, Cold A/B banks (`0x603B_E000` / `0x603B_F000`)
+/// are stored inside 1088-byte `HWCAW001` authenticated envelopes encrypted under the chip's
+/// 96-byte hardware `COLLATERAL_SECRET` (ACRAM slots `261..263`), which factory `boot0` wipes
+/// automatically before any unauthorized or foreign-signed `boot1`/`alt-boot1` executes.
 pub struct Bao1xRramStorage {
     rram: Reram,
+    #[cfg(feature = "collateral-wrap")]
+    nonce_counter: u64,
+    #[cfg(feature = "collateral-wrap")]
+    last_trng_word: u32,
 }
 
 impl Bao1xRramStorage {
     pub fn new() -> Self {
-        Self { rram: Reram::new() }
+        Self {
+            rram: Reram::new(),
+            #[cfg(feature = "collateral-wrap")]
+            nonce_counter: 0,
+            #[cfg(feature = "collateral-wrap")]
+            last_trng_word: 0,
+        }
+    }
+
+    #[cfg(feature = "collateral-wrap")]
+    fn read_collateral_secret() -> Result<Zeroizing<[u8; COLLATERAL_KEY_LEN]>, HwcaError> {
+        // Flush D-cache before inspecting Coreuser/RRC registers and reading ACRAM slots so no
+        // stale Boot1-mode zero line can persist across the boot1 -> baremetal transition.
+        bao1x_hal::cache_flush();
+
+        // Verify hardware Coreuser isolation lock (`PROTECT=1`, `ENABLE=1`, `INVERT_PRIV=0`) and
+        // RRC security mode before trusting COLLATERAL_SECRET.
+        let cu = CSR::new(utra::coreuser::HW_COREUSER_BASE as *mut u32);
+        if cu.rf(utra::coreuser::PROTECT_PROTECT) != 1
+            || cu.rf(utra::coreuser::CONTROL_ENABLE) != 1
+            || cu.rf(utra::coreuser::CONTROL_INVERT_PRIV) != 0
+        {
+            return Err(HwcaError::StorageIoError);
+        }
+        let rrc = CSR::new(utra::rrc::HW_RRC_BASE as *mut u32);
+        if (rrc.r(utra::rrc::SFR_RRCCR) & bao1x_hal::rram::SECURITY_MODE)
+            != bao1x_hal::rram::SECURITY_MODE
+        {
+            return Err(HwcaError::StorageIoError);
+        }
+
+        let owc = OneWayCounter::new();
+        let oem = owc.get(OEM_MODE).map_err(|_| HwcaError::StorageIoError)?;
+        if oem == 0 {
+            return Err(HwcaError::StorageIoError);
+        }
+        let slot_mgr = SlotManager::new();
+        let AccessSettings::Data(sa) = slot_mgr
+            .get_acl(&COLLATERAL_SECRET)
+            .map_err(|_| HwcaError::StorageIoError)?;
+        if sa.get_partition_access() != PartitionAccess::Fw0 {
+            return Err(HwcaError::StorageIoError);
+        }
+        let pub_bytes = slot_mgr
+            .read(&COLLATERAL_PUBLIC)
+            .map_err(|_| HwcaError::StorageIoError)?;
+        if pub_bytes.len() != 32 || is_blank_bytes(pub_bytes) {
+            return Err(HwcaError::StorageIoError);
+        }
+        let sec_bytes = slot_mgr
+            .read(&COLLATERAL_SECRET)
+            .map_err(|_| HwcaError::StorageIoError)?;
+        if sec_bytes.len() != COLLATERAL_KEY_LEN
+            || is_blank_bytes(sec_bytes)
+            || sec_bytes.chunks_exact(32).any(is_blank_bytes)
+        {
+            return Err(HwcaError::StorageIoError);
+        }
+        let mut key = Zeroizing::new([0u8; COLLATERAL_KEY_LEN]);
+        key.copy_from_slice(sec_bytes);
+        Ok(key)
+    }
+
+    #[cfg(feature = "collateral-wrap")]
+    fn read_trng_nonce_24(
+        &mut self,
+        prev_bank_bytes: Option<&[u8]>,
+    ) -> Result<[u8; ENVELOPE_NONCE_LEN], HwcaError> {
+        let csr = CSR::new(utra::trng::HW_TRNG_BASE as *mut u32);
+        let mut h = Sha384::new();
+        h.update(b"hwca-dabao-envelope-nonce-v2");
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
+        h.update(self.nonce_counter.to_le_bytes());
+
+        // Mix chip UUID, hardware ticktimer, and prior bank bytes (defense-in-depth against
+        // cross-reboot nonce reuse) alongside 16 BUFREADY-gated, health-tested RO-TRNG words.
+        let slot_mgr = SlotManager::new();
+        if let Ok(raw_uuid) = slot_mgr.read(&UUID) {
+            h.update(raw_uuid);
+        }
+        let tt = CSR::new(utra::ticktimer::HW_TICKTIMER_BASE as *mut u32);
+        h.update(tt.r(utra::ticktimer::TIME0).to_le_bytes());
+        h.update(tt.r(utra::ticktimer::TIME1).to_le_bytes());
+        if let Some(prev) = prev_bank_bytes {
+            h.update(prev);
+        }
+
+        let mut words = [0u32; 16];
+        let mut ones = 0u32;
+        let mut repeats = 0u32;
+        let mut stuck = 0u32;
+        for slot in words.iter_mut() {
+            let w = read_trng_raw_word_checked(&csr).map_err(|_| HwcaError::StorageIoError)?;
+            if w == 0 || w == u32::MAX {
+                stuck += 1;
+            }
+            if w == self.last_trng_word {
+                repeats += 1;
+            }
+            self.last_trng_word = w;
+            ones += w.count_ones();
+            *slot = w;
+            h.update(w.to_le_bytes());
+        }
+        let all_equal = words.iter().all(|&w| w == words[0]);
+        for w in words.iter_mut() {
+            *w = 0;
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        // Continuous NIST SP 800-90B style RCT + adaptive proportion bounds on 512 raw bits.
+        if all_equal || repeats >= 3 || stuck >= 3 || !(128..=384).contains(&ones) {
+            return Err(HwcaError::StorageIoError);
+        }
+        let mut digest = [0u8; 48];
+        digest.copy_from_slice(&h.finalize());
+        let mut nonce = [0u8; ENVELOPE_NONCE_LEN];
+        nonce.copy_from_slice(&digest[..ENVELOPE_NONCE_LEN]);
+        hwca_core::zeroize_bytes(&mut digest);
+        if is_blank_bytes(&nonce) {
+            hwca_core::zeroize_bytes(&mut nonce);
+            return Err(HwcaError::StorageIoError);
+        }
+        Ok(nonce)
     }
 
     #[inline]
@@ -231,22 +404,78 @@ impl Bao1xRramStorage {
             let chunk_off = offset + chunk_idx * verify.len();
             Self::read_rram_volatile(chunk_off, &mut verify[..expected.len()])?;
             if verify[..expected.len()] != *expected {
-                verify.fill(0);
+                hwca_core::zeroize_bytes(&mut verify);
                 return Err(HwcaError::StorageIoError);
             }
         }
-        verify.fill(0);
+        hwca_core::zeroize_bytes(&mut verify);
         Ok(())
     }
 }
 
 impl StorageBackend for Bao1xRramStorage {
     fn read_cold(&self, bank: SlotBank, out: &mut [u8; COLD_SLOT_SIZE]) -> Result<(), HwcaError> {
-        Self::read_rram_volatile(Self::cold_offset(bank), out)
+        #[cfg(not(feature = "collateral-wrap"))]
+        {
+            Self::read_rram_volatile(Self::cold_offset(bank), out)
+        }
+        #[cfg(feature = "collateral-wrap")]
+        {
+            // Always verify hardware COLLATERAL_SECRET availability up front (fail-closed if
+            // boot0 wiped collateral or Coreuser/boot1 is misconfigured).
+            let key = Self::read_collateral_secret()?;
+            let mut env = [0u8; COLD_ENVELOPE_SIZE];
+            Self::read_rram_volatile(Self::cold_offset(bank), &mut env)?;
+            if is_blank_bytes(&env) {
+                hwca_core::zeroize_bytes(&mut env);
+                out.fill(ERASE_BYTE);
+                return Ok(());
+            }
+            let res = critical_section::with(|_cs| {
+                open_cold_envelope(&Bao1xCrypto, &key, bank, &env, out)
+            });
+            hwca_core::zeroize_bytes(&mut env);
+            scrub_stack_2k();
+            res
+        }
     }
 
     fn write_cold(&mut self, bank: SlotBank, data: &[u8; COLD_SLOT_SIZE]) -> Result<(), HwcaError> {
-        self.write_rram_verified(Self::cold_offset(bank), data)
+        #[cfg(not(feature = "collateral-wrap"))]
+        {
+            self.write_rram_verified(Self::cold_offset(bank), data)
+        }
+        #[cfg(feature = "collateral-wrap")]
+        {
+            // Factory wipe writes raw ERASE_BYTE across the full 1088-byte envelope slot so the
+            // bank is cleanly erased on RRAM even when recovering from a wiped collateral state.
+            if data.iter().all(|&b| b == ERASE_BYTE) {
+                let blank = [ERASE_BYTE; COLD_ENVELOPE_SIZE];
+                return self.write_rram_verified(Self::cold_offset(bank), &blank);
+            }
+            let key = Self::read_collateral_secret()?;
+            let mut prev_hdr = [0u8; 64];
+            let prev_slice = if Self::read_rram_volatile(Self::cold_offset(bank), &mut prev_hdr)
+                .is_ok()
+                && !is_blank_bytes(&prev_hdr)
+            {
+                Some(&prev_hdr[..])
+            } else {
+                None
+            };
+            let mut nonce = self.read_trng_nonce_24(prev_slice)?;
+            hwca_core::zeroize_bytes(&mut prev_hdr);
+            let mut env = [0u8; COLD_ENVELOPE_SIZE];
+            let seal_res = critical_section::with(|_cs| {
+                seal_cold_envelope(&Bao1xCrypto, &key, bank, &nonce, data, &mut env)
+            });
+            hwca_core::zeroize_bytes(&mut nonce);
+            scrub_stack_2k();
+            seal_res?;
+            let write_res = self.write_rram_verified(Self::cold_offset(bank), &env);
+            hwca_core::zeroize_bytes(&mut env);
+            write_res
+        }
     }
 
     fn read_hot(&self, idx: usize, out: &mut [u8; HOT_SLOT_SIZE]) -> Result<(), HwcaError> {
@@ -352,30 +581,13 @@ impl Bao1xTrng {
     }
 
     fn read_raw_word(&mut self) -> Result<u32, HwcaError> {
-        let mut iters = 0u32;
-        while (self.csr.r(utra::trng::SFR_SR) & Status::BUFREADY.bits()) == 0 {
-            iters += 1;
-            if iters >= MAX_TRNG_POLL_ITERS {
+        match read_trng_raw_word_checked(&self.csr) {
+            Ok(w) => Ok(w),
+            Err(e) => {
                 self.healthy = false;
-                return Err(HwcaError::CaSignFailed);
+                Err(e)
             }
-            core::hint::spin_loop();
         }
-        let word = self.csr.r(utra::trng::SFR_BUF);
-        // Advance guardband by discarding 2 fresh SFR_BUF words (fixes upstream SFR_SR bug).
-        for _ in 0..2 {
-            let mut g = 0u32;
-            while (self.csr.r(utra::trng::SFR_SR) & Status::BUFREADY.bits()) == 0 {
-                g += 1;
-                if g >= MAX_TRNG_POLL_ITERS {
-                    self.healthy = false;
-                    return Err(HwcaError::CaSignFailed);
-                }
-                core::hint::spin_loop();
-            }
-            let _ = self.csr.r(utra::trng::SFR_BUF);
-        }
-        Ok(word)
     }
 
     /// Condition 1024 health-tested raw RO-TRNG bits + chip UUID + monotonic counter through SHA-384.
@@ -510,6 +722,9 @@ pub struct DabaoHwca {
     iox: Iox,
     core: Option<HwcaCore<Bao1xCrypto, Bao1xRramStorage>>,
     storage_corrupt: bool,
+    collateral_err: bool,
+    #[cfg(feature = "collateral-wrap")]
+    collateral_ok: bool,
     bootwait_enabled: bool,
 }
 
@@ -525,11 +740,17 @@ impl DabaoHwca {
 
         let bootwait_enabled = Self::query_bootwait_enabled();
 
-        let (core, storage_corrupt) = match HwcaCore::load(Bao1xCrypto, Bao1xRramStorage::new()) {
-            Ok(c) => (Some(c), false),
-            Err(HwcaError::StorageCorrupt) => (None, true),
-            Err(_) => (None, true),
-        };
+        // Check hardware COLLATERAL_SECRET status ONCE at boot so unauthenticated `hwca-info`
+        // never triggers repeated reads of secret ACRAM slots.
+        #[cfg(feature = "collateral-wrap")]
+        let collateral_ok = Bao1xRramStorage::read_collateral_secret().is_ok();
+
+        let (core, storage_corrupt, collateral_err) =
+            match HwcaCore::load(Bao1xCrypto, Bao1xRramStorage::new()) {
+                Ok(c) => (Some(c), false, false),
+                Err(HwcaError::StorageIoError) => (None, false, true),
+                Err(_) => (None, true, false),
+            };
 
         Self {
             trng,
@@ -537,8 +758,23 @@ impl DabaoHwca {
             iox,
             core,
             storage_corrupt,
+            collateral_err,
+            #[cfg(feature = "collateral-wrap")]
+            collateral_ok,
             bootwait_enabled,
         }
+    }
+
+    fn check_storage_ready(&self) -> bool {
+        if self.collateral_err {
+            crate::println!("ERR {:?}", HwcaError::StorageIoError);
+            return false;
+        }
+        if self.storage_corrupt {
+            crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+            return false;
+        }
+        true
     }
 
     fn query_bootwait_enabled() -> bool {
@@ -660,7 +896,7 @@ impl DabaoHwca {
                 self.bootwait_enabled = Self::query_bootwait_enabled();
                 let up = self.uptime.uptime_secs();
                 crate::println!(
-                    "HWCA_VERSION hwca-dabao/0.3.0 (kani-verified, P-384/SHA-384, Protocol-v2, Multi-SAN/IP-CIDR/RSA-Leaf, WebAuthn-Agent, Cold-A/B+Hot-Ring)"
+                    "HWCA_VERSION hwca-dabao/0.4.0 (kani-verified, P-384/SHA-384, Protocol-v2, Multi-SAN/IP-CIDR/RSA-Leaf, WebAuthn-Agent, Cold-A/B+Hot-Ring)"
                 );
                 #[cfg(not(feature = "carrier-v16"))]
                 crate::println!(
@@ -685,9 +921,37 @@ impl DabaoHwca {
                 } else {
                     crate::println!("BOOTWAIT DISABLED (production secure boot)");
                 }
+                let oem_mode = OneWayCounter::new().get(OEM_MODE).unwrap_or(0);
+                let col_pub_ok = SlotManager::new()
+                    .read(&COLLATERAL_PUBLIC)
+                    .map(|b| b.len() == 32 && !hwca_core::storage::is_blank_bytes(b))
+                    .unwrap_or(false);
+                #[cfg(feature = "collateral-wrap")]
+                {
+                    crate::println!(
+                        "COLLATERAL_WRAP ENABLED (oem_mode={} collateral_pub={} state={})",
+                        oem_mode,
+                        if col_pub_ok { "SET" } else { "ERASED" },
+                        if self.collateral_ok { "OK" } else { "ERR" }
+                    );
+                }
+                #[cfg(not(feature = "collateral-wrap"))]
+                {
+                    crate::println!(
+                        "COLLATERAL_WRAP DISABLED (oem_mode={} collateral_pub={})",
+                        oem_mode,
+                        if col_pub_ok { "SET" } else { "ERASED" }
+                    );
+                }
                 crate::println!("TRNG_HEALTH {}", if self.trng.healthy { "OK" } else { "FAULT" });
                 crate::println!("UPTIME_SECS {}", up);
 
+                if self.collateral_err {
+                    crate::println!(
+                        "STATE COLLATERAL_UNAVAILABLE (hardware COLLATERAL_SECRET erased or custom boot1 missing; do NOT wipe unless re-provisioning — run 'hwca-wipe FORCE' with PROD_LOCK armed)"
+                    );
+                    return true;
+                }
                 if self.storage_corrupt {
                     crate::println!(
                         "STATE CORRUPT (arm PROD_LOCK and run 'hwca-wipe CONFIRM' to recover)"
@@ -792,8 +1056,14 @@ impl DabaoHwca {
                 true
             }
             "hwca-wipe" => {
-                if too_many || argc != 1 || args[0] != "CONFIRM" {
-                    crate::println!("ERR usage: hwca-wipe CONFIRM (requires PROD_LOCK armed)");
+                if too_many || argc != 1 || (args[0] != "CONFIRM" && args[0] != "FORCE") {
+                    crate::println!(
+                        "ERR usage: hwca-wipe CONFIRM|FORCE (requires PROD_LOCK armed)"
+                    );
+                    return true;
+                }
+                if self.collateral_err && args[0] != "FORCE" {
+                    crate::println!("ERR CollateralUnavailableUseForce");
                     return true;
                 }
                 let lock = self.read_prod_lock();
@@ -805,23 +1075,38 @@ impl DabaoHwca {
                     match core.factory_wipe(lock) {
                         Ok(()) => {
                             self.storage_corrupt = false;
+                            self.collateral_err = false;
                             crate::println!("OK WIPED");
                         }
                         Err(e) => crate::println!("ERR {:?}", e),
                     }
                 } else {
-                    // Storage was corrupt on boot: erase directly via hwca_core::storage::wipe_all
-                    // and reload a clean uninitialized core!
+                    // Storage was corrupt or collateral was unavailable on boot: erase directly
+                    // via hwca_core::storage::wipe_all and reload state cleanly.
                     let mut st = Bao1xRramStorage::new();
                     match hwca_core::storage::wipe_all(&mut st) {
-                        Ok(()) => match HwcaCore::load(Bao1xCrypto, st) {
-                            Ok(fresh) => {
-                                self.core = Some(fresh);
-                                self.storage_corrupt = false;
-                                crate::println!("OK WIPED");
+                        Ok(()) => {
+                            #[cfg(feature = "collateral-wrap")]
+                            {
+                                self.collateral_ok =
+                                    Bao1xRramStorage::read_collateral_secret().is_ok();
                             }
-                            Err(e) => crate::println!("ERR {:?}", e),
-                        },
+                            match HwcaCore::load(Bao1xCrypto, st) {
+                                Ok(fresh) => {
+                                    self.core = Some(fresh);
+                                    self.storage_corrupt = false;
+                                    self.collateral_err = false;
+                                    crate::println!("OK WIPED");
+                                }
+                                Err(HwcaError::StorageIoError) => {
+                                    self.core = None;
+                                    self.storage_corrupt = false;
+                                    self.collateral_err = true;
+                                    crate::println!("OK WIPED (collateral still unavailable)");
+                                }
+                                Err(e) => crate::println!("ERR {:?}", e),
+                            }
+                        }
                         Err(e) => crate::println!("ERR {:?}", e),
                     }
                 }
@@ -837,13 +1122,19 @@ impl DabaoHwca {
                     crate::println!("ERR {:?}", HwcaError::ProdLocked);
                     return true;
                 }
+                // Drop HwcaCore immediately so CaSecrets::ZeroizeOnDrop runs before hardware reset.
+                self.core = None;
+                scrub_stack_2k();
                 crate::println!("OK RESETTING");
                 crate::platform::delay(50);
                 wipe_ram_and_hw_reset();
             }
             "hwca-init" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
                     return true;
                 }
                 let lock = self.read_prod_lock();
@@ -893,8 +1184,11 @@ impl DabaoHwca {
                 true
             }
             "hwca-init-import" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
                     return true;
                 }
                 if argc < 5 {
@@ -953,8 +1247,11 @@ impl DabaoHwca {
                 true
             }
             "hwca-set-policy" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
                     return true;
                 }
                 if too_many || argc != 4 {
@@ -1010,8 +1307,11 @@ impl DabaoHwca {
                 true
             }
             "hwca-config" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
                     return true;
                 }
                 if argc < 3 {
@@ -1044,8 +1344,11 @@ impl DabaoHwca {
                 true
             }
             "hwca-set-ski" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
                     return true;
                 }
                 if too_many || argc != 1 {
@@ -1076,8 +1379,11 @@ impl DabaoHwca {
                 true
             }
             "hwca-enroll" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
                     return true;
                 }
                 if too_many || !(3..=5).contains(&argc) {
@@ -1146,8 +1452,11 @@ impl DabaoHwca {
                 true
             }
             "hwca-revoke" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
                     return true;
                 }
                 if too_many || argc != 1 {
@@ -1177,8 +1486,7 @@ impl DabaoHwca {
                 true
             }
             "hwca-nonce" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
                     return true;
                 }
                 if too_many || argc != 0 {
@@ -1205,8 +1513,7 @@ impl DabaoHwca {
                 true
             }
             "hwca-sign" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
                     return true;
                 }
                 if too_many || argc != 8 {
@@ -1303,8 +1610,7 @@ impl DabaoHwca {
                 true
             }
             "hwca-sign-webauthn" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
                     return true;
                 }
                 if too_many || argc != 9 {
@@ -1412,8 +1718,7 @@ impl DabaoHwca {
                 true
             }
             "hwca-tls-csr" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
                     return true;
                 }
                 if too_many || argc != 0 {
@@ -1444,8 +1749,7 @@ impl DabaoHwca {
                 true
             }
             "hwca-tls-sign" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
                     return true;
                 }
                 if too_many || (argc != 5 && argc != 6) {
@@ -1586,8 +1890,7 @@ impl DabaoHwca {
                 true
             }
             "hwca-tls-check" => {
-                if self.storage_corrupt {
-                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                if !self.check_storage_ready() {
                     return true;
                 }
                 if too_many || (argc != 4 && argc != 5) {

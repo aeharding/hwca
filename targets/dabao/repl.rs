@@ -122,11 +122,8 @@ impl Repl {
             crate::println!("ERR BadWireCommand");
         }
 
-        // Zeroize stack copy of command line before returning.
-        for b in local.iter_mut() {
-            *b = 0;
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        // Volatile-zeroize stack copy of command line before returning (cannot be elided by LLVM).
+        hwca_core::zeroize_bytes(&mut local[..line_len]);
         Ok(())
     }
 
@@ -135,10 +132,7 @@ impl Repl {
     }
 
     fn reset_buf(&mut self) {
-        for b in self.buf[..self.len].iter_mut() {
-            *b = 0;
-        }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        hwca_core::zeroize_bytes(&mut self.buf[..self.len]);
         self.len = 0;
         self.overflow = false;
         self.do_cmd = false;

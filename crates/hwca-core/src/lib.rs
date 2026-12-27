@@ -25,6 +25,7 @@
 //!    embedded inside DER X.509 encoding.
 //! 5. Power-loss-safe split Cold A/B + Hot Circular Ring persistence with SHA-384 integrity MACs.
 
+pub mod envelope;
 pub mod ssh_cert;
 pub mod storage;
 pub mod wire;
@@ -132,7 +133,7 @@ pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
-/// Volatile zeroization helper (`zeroize::Zeroize` in production, `.fill(0)` under Kani).
+/// Volatile zeroization helper (`zeroize::Zeroize` in production, O(1) `fill(0)` under Kani).
 #[inline(always)]
 pub fn zeroize_bytes(buf: &mut [u8]) {
     #[cfg(not(kani))]

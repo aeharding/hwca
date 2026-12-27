@@ -1,6 +1,6 @@
 [package]
 name = "hwca-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Formally verified #![no_std] policy-enforcing hardware Certificate Authority core (P-384 / SHA-384 / CTAP2 ES384)"

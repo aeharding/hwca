@@ -585,11 +585,28 @@ pub fn load_cold_ab<C: CryptoBackend, S: StorageBackend>(
 ) -> Result<Option<(SlotBank, CaSecrets, ColdConfig)>, HwcaError> {
     let mut raw_a = [0u8; COLD_SLOT_SIZE];
     let mut raw_b = [0u8; COLD_SLOT_SIZE];
-    storage.read_cold(SlotBank::A, &mut raw_a)?;
-    storage.read_cold(SlotBank::B, &mut raw_b)?;
 
-    let res_a = decode_cold_slot(crypto, &raw_a);
-    let res_b = decode_cold_slot(crypto, &raw_b);
+    // Propagate hard I/O errors immediately (e.g. missing/wiped COLLATERAL_SECRET or bus error),
+    // but treat per-bank `StorageCorrupt` (e.g. torn encrypted envelope during power loss) as a
+    // failed decode so failover to the intact sibling bank still works!
+    let (res_a, bank_a_env_corrupt) = match storage.read_cold(SlotBank::A, &mut raw_a) {
+        Ok(()) => (decode_cold_slot(crypto, &raw_a), false),
+        Err(HwcaError::StorageCorrupt) => (Err(HwcaError::StorageCorrupt), true),
+        Err(e) => {
+            zeroize_bytes(&mut raw_a[40..136]);
+            return Err(e);
+        }
+    };
+    let (res_b, bank_b_env_corrupt) = match storage.read_cold(SlotBank::B, &mut raw_b) {
+        Ok(()) => (decode_cold_slot(crypto, &raw_b), false),
+        Err(HwcaError::StorageCorrupt) => (Err(HwcaError::StorageCorrupt), true),
+        Err(e) => {
+            zeroize_bytes(&mut raw_a[40..136]);
+            zeroize_bytes(&mut raw_b[40..136]);
+            return Err(e);
+        }
+    };
+
     let result = match (res_a, res_b) {
         (Ok((sa, ca)), Ok((sb, cb))) => {
             if cb.generation > ca.generation {
@@ -601,8 +618,13 @@ pub fn load_cold_ab<C: CryptoBackend, S: StorageBackend>(
         (Ok((sa, ca)), Err(_)) => Ok(Some((SlotBank::A, sa, ca))),
         (Err(_), Ok((sb, cb))) => Ok(Some((SlotBank::B, sb, cb))),
         (Err(_), Err(_)) => {
-            // Only scan for blank/erased banks when neither bank decoded cleanly!
-            if is_blank_bytes(&raw_a) && is_blank_bytes(&raw_b) {
+            // Only treat as factory-blank when NEITHER bank failed envelope authentication
+            // AND both raw buffers are uniform blank/erased bytes.
+            if !bank_a_env_corrupt
+                && !bank_b_env_corrupt
+                && is_blank_bytes(&raw_a)
+                && is_blank_bytes(&raw_b)
+            {
                 Ok(None)
             } else {
                 Err(HwcaError::StorageCorrupt)

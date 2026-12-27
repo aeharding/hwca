@@ -16,6 +16,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4321
 BAREMETAL_START = 0x60060000
 BAREMETAL_END = 0x600A0000
+UPDATER_END = 0x603BE000  # strictly below hwca Cold Bank A (0x603B_E000)
 EXPECTED_UF2_FAMILY = 0xA7D76373
 WROTE_RE = re.compile(r"Wrote\s+(\d+)\s+to\s+(0x[0-9a-fA-F]+)")
 
@@ -39,18 +40,25 @@ def send_cmd(sock: socket.socket, cmd: str, wait: float = 0.4) -> str:
     return drain(sock, wait).decode("utf-8", errors="replace")
 
 
-def parse_and_validate_uf2(data: bytes) -> list[tuple[bytes, int, int]]:
+def parse_and_validate_uf2(
+    data: bytes, allow_updater: bool = False
+) -> list[tuple[bytes, int, int]]:
     """Validate EVERY 512-byte UF2 block strictly in memory before touching hardware."""
+    max_end = UPDATER_END if allow_updater else BAREMETAL_END
     if not data or (len(data) % 512) != 0:
         raise ValueError(f"Invalid UF2 byte length: {len(data)} (must be non-empty multiple of 512)")
     total = len(data) // 512
     blocks: list[tuple[bytes, int, int]] = []
     for i in range(total):
         blk = data[i * 512 : (i + 1) * 512]
-        m0, m1, _flags, addr, size, blkno, numblks, fam = struct.unpack("<IIIIIIII", blk[:32])
+        m0, m1, flags, addr, size, blkno, numblks, fam = struct.unpack("<IIIIIIII", blk[:32])
         (m2,) = struct.unpack("<I", blk[508:512])
         if (m0, m1, m2) != (0x0A324655, 0x9E5D5157, 0x0AB16F30):
             raise ValueError(f"Bad UF2 magic in block {i}")
+        if (flags & 0x00002000) == 0 or (flags & 0x00000001) != 0:
+            raise ValueError(
+                f"Bad UF2 flags 0x{flags:08x} in block {i} (expected FAMILY_ID_PRESENT and !NOT_MAIN_FLASH)"
+            )
         if blkno != i or numblks != total:
             raise ValueError(f"Bad UF2 block numbering {blkno}/{numblks} at index {i}/{total}")
         if size == 0 or size > 476:
@@ -59,10 +67,10 @@ def parse_and_validate_uf2(data: bytes) -> list[tuple[bytes, int, int]]:
             raise ValueError(
                 f"Unexpected UF2 family 0x{fam:08x} in block {i} (expected 0x{EXPECTED_UF2_FAMILY:08x})"
             )
-        if addr < BAREMETAL_START or addr + size > BAREMETAL_END:
+        if addr < BAREMETAL_START or addr + size > max_end:
             raise ValueError(
-                f"UF2 block {i} out of baremetal partition: 0x{addr:08x}..0x{addr+size:08x} "
-                f"(allowed 0x{BAREMETAL_START:08x}..0x{BAREMETAL_END:08x})"
+                f"UF2 block {i} out of allowed partition: 0x{addr:08x}..0x{addr+size:08x} "
+                f"(allowed 0x{BAREMETAL_START:08x}..0x{max_end:08x})"
             )
         blocks.append((blk, addr, size))
     return blocks
@@ -84,9 +92,10 @@ def flash(
     port: int = DEFAULT_PORT,
     boot_after: bool = True,
     allow_hwca_reset: bool = True,
+    allow_updater: bool = False,
 ) -> None:
     data = uf2_path.read_bytes()
-    blocks = parse_and_validate_uf2(data)
+    blocks = parse_and_validate_uf2(data, allow_updater=allow_updater)
     total = len(blocks)
 
     def open_sock() -> socket.socket:
@@ -195,6 +204,11 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--no-boot", action="store_true", help="Stay at boot1 prompt after flashing")
     ap.add_argument("--no-reset", action="store_true", help="Do not attempt hwca-reset probe")
+    ap.add_argument(
+        "--allow-updater",
+        action="store_true",
+        help="Allow larger boot-updater UF2 images up to 0x603BE000 (still strictly below Cold Bank A)",
+    )
     args = ap.parse_args()
     flash(
         args.uf2,
@@ -202,6 +216,7 @@ def main() -> None:
         port=args.port,
         boot_after=not args.no_boot,
         allow_hwca_reset=not args.no_reset,
+        allow_updater=args.allow_updater,
     )
 
 
