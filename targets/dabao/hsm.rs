@@ -939,7 +939,7 @@ impl DabaoHwca {
                 let sealed = self.is_sealed();
                 let up = self.uptime.uptime_secs();
                 crate::println!(
-                    "HWCA_VERSION hwca-dabao/0.4.0 (kani-verified, P-384/SHA-384, Protocol-v2, Multi-SAN/IP-CIDR/RSA-Leaf, WebAuthn-Agent, Cold-A/B+Hot-Ring)"
+                    "HWCA_VERSION hwca-dabao/0.4.1 (kani-verified, P-384/SHA-384, Protocol-v2, Multi-SAN/IP-CIDR/RSA-Leaf, WebAuthn-Agent, Dev-SSH-OIDC, Cold-A/B+Hot-Ring)"
                 );
                 if sealed {
                     crate::println!(
@@ -1789,6 +1789,70 @@ impl DabaoHwca {
                     },
                     &auth_buf[..auth_len],
                     &sig_rs,
+                    *cert_nonce,
+                    &hedg_ad,
+                    up,
+                    None,
+                    &mut cert_buf,
+                ) {
+                    Ok((cert_len, serial)) => {
+                        let b64 = general_purpose::STANDARD.encode(&cert_buf[..cert_len]);
+                        crate::println!(
+                            "OK CERT_SSH {} ssh-ed25519-cert-v01@openssh.com {} hwca#{}",
+                            serial,
+                            b64,
+                            serial
+                        );
+                    }
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-sign-dev" => {
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if too_many || argc != 3 {
+                    crate::println!(
+                        "ERR usage: hwca-sign-dev <user_ed25519_hex_64> <valid_after> <valid_before>"
+                    );
+                    return true;
+                }
+                if let Err(msg) = self.check_signing_posture() {
+                    crate::println!("ERR {}", msg);
+                    return true;
+                }
+                let mut user_pub = [0u8; 32];
+                if let Err(e) = decode_hex_exact(args[0].as_bytes(), &mut user_pub) {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+                let Ok(va) = parse_u64_dec(args[1].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(vb) = parse_u64_dec(args[2].as_bytes()) else {
+                    crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                    return true;
+                };
+                let Ok(cert_nonce) = self.trng.fill_32() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let Ok(hedg_ad) = self.trng.fill_48() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let up = self.uptime.uptime_secs();
+                let mut cert_buf = [0u8; 1024];
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.sign_dev_ssh(
+                    user_pub,
+                    va,
+                    vb,
                     *cert_nonce,
                     &hedg_ad,
                     up,

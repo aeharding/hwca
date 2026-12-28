@@ -641,7 +641,8 @@ def main() -> None:
             nonce = validate_hex(str(nresp["nonce_hex"]), 32, "nonce")
 
             now = int(time.time())
-            va, vb = now, now + args.ttl
+            skew = min(60, args.ttl // 2)
+            va, vb = now - skew, now - skew + args.ttl
             ch_hash = compute_ssh_challenge_hash_v2(rp_id, nonce, user_pub, args.principal, va, vb)
             dev = pick_fido(args.device)
             candidates = [(args.slot, cred_id_b64)]
@@ -823,7 +824,8 @@ def main() -> None:
 
             # Protocol v2 Step 2: compute clientDataHash LOCALLY from pinned rp_id + local request.
             now = int(time.time())
-            va, vb = now, now + args.ttl
+            skew = min(60, args.ttl // 2)
+            va, vb = now - skew, now - skew + args.ttl
             ch_hash = compute_ssh_challenge_hash_v2(rp_id, nonce, user_pub, args.principal, va, vb)
 
             dev = pick_fido(args.device)

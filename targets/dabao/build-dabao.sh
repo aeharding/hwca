@@ -45,7 +45,11 @@ python3 "${HWCA_ROOT}/targets/dabao/patch_xous_baremetal.py" "${PATCH_ARGS[@]}"
 
 (
   cd "${XOUS_CORE_DIR}"
-  CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo xtask bao1x-baremetal-dabao
+  # Disable LLVM RISCVMachineOutliner (`OUTLINED_FUNCTION_*` `t0` stubs) so codegen matches
+  # upstream xous-core (`opt-level="s"` has no outliner) while still fitting inside 256 KiB FLASH.
+  CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+    RUSTFLAGS="${RUSTFLAGS:-} -Cllvm-args=--enable-machine-outliner=never" \
+    cargo xtask bao1x-baremetal-dabao
 )
 
 ELF="${XOUS_CORE_DIR}/target/riscv32imac-unknown-none-elf/release/baremetal"
@@ -123,7 +127,7 @@ if hits:
     raise SystemExit(f"FAIL: Forbidden debug strings found in baremetal ELF: {hits}")
 
 required = [
-    b"HWCA_VERSION hwca-dabao/0.4.0",
+    b"HWCA_VERSION hwca-dabao/0.4.1",
     b"BOOTWAIT",
     b"COLLATERAL_WRAP",
     b"ADMIN_SEALED",
@@ -135,16 +139,17 @@ required = [
     b"hwca-nonce",
     b"hwca-sign",
     b"hwca-sign-webauthn",
+    b"hwca-sign-dev",
     b"hwca-reset",
 ]
 if collateral_wrap:
     required.append(b"HWCAW001")
 missing = [s.decode("ascii") for s in required if s not in blob]
 if missing:
-    raise SystemExit(f"FAIL: Expected hwca v0.4.0 markers missing from ELF: {missing}")
+    raise SystemExit(f"FAIL: Expected hwca v0.4.1 markers missing from ELF: {missing}")
 
 print(
-    f"[ELF AUDIT OK] Zero forbidden debug commands; all hwca v0.4.0 markers verified "
+    f"[ELF AUDIT OK] Zero forbidden debug commands; all hwca v0.4.1 markers verified "
     f"(collateral_wrap={collateral_wrap}, {len(blob)} B ELF)"
 )
 EOF

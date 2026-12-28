@@ -99,6 +99,9 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
 /// Minimum interval between automated TLS leaf issuances (seconds of monotonic hardware uptime).
 pub const MIN_TLS_ISSUE_INTERVAL_SECS: u64 = 10;
 
+/// Minimum interval between unattended `ssh-dev` (OIDC-delegated lab) issuances (seconds of monotonic uptime).
+pub const MIN_DEV_SSH_ISSUE_INTERVAL_SECS: u64 = 10;
+
 /// Default CTAP2 Relying Party ID.
 pub const DEFAULT_RP_ID: &[u8] = b"ca.home.arpa";
 
@@ -1167,6 +1170,8 @@ struct ActiveState {
     hot: HotCounters,
     tls_session_seq: u32,
     last_tls_uptime: Option<u64>,
+    dev_ssh_session_seq: u32,
+    last_dev_ssh_uptime: Option<u64>,
 }
 
 /// Core hardware Certificate Authority state machine with split Cold A/B + Hot Ring persistence.
@@ -1228,6 +1233,8 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
                     hot,
                     tls_session_seq: 0,
                     last_tls_uptime: None,
+                    dev_ssh_session_seq: 0,
+                    last_dev_ssh_uptime: None,
                 })
             }
             None => None,
@@ -1268,6 +1275,8 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
                 hot,
                 tls_session_seq: 0,
                 last_tls_uptime: None,
+                dev_ssh_session_seq: 0,
+                last_dev_ssh_uptime: None,
             }),
             pending: [PendingNonce::empty(); MAX_PENDING_NONCES],
             next_nonce_id: 1,
@@ -1579,6 +1588,8 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
             hot,
             tls_session_seq: 0,
             last_tls_uptime: None,
+            dev_ssh_session_seq: 0,
+            last_dev_ssh_uptime: None,
         });
         self.clear_all_pending();
         Ok(())
@@ -2326,6 +2337,100 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
             }
         };
         Ok((total_len, next_serial))
+    }
+
+    /// Mint an OpenSSH user certificate **structurally hard-coded to `SshPrincipal::SshDev` only**
+    /// (isolated `vlan7-lab` tier, e.g. OIDC-verified by `ca.home.arpa` against Pocket ID for Heeler).
+    ///
+    /// Security & wear invariants enforced on-chip:
+    /// - Principal is hard-coded to `SshPrincipal::SshDev` (no principal parameter exists; can NEVER
+    ///   mint `ssh-home`, `ssh-prod`, `ssh-backup`, `agent-home`, or `agent-prod`).
+    /// - `TTL <= 7d` (`SshDev.max_ttl_secs()`), valid Ed25519 pubkey, `permit-port-forwarding` + `permit-pty`.
+    /// - Monotonic hardware uptime rate limit (`>= MIN_DEV_SSH_ISSUE_INTERVAL_SECS`).
+    /// - Zero per-cert RRAM wear: unique 64-bit serial with high bit set
+    ///   `(1<<63) | ((boot_epoch & 0x7FFF_FFFF) << 32) | dev_ssh_session_seq`, disjoint from
+    ///   Hot Ring sequential SSH serials (`1..2^63-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_dev_ssh(
+        &mut self,
+        user_ed25519_pub: [u8; 32],
+        valid_after: u64,
+        valid_before: u64,
+        cert_nonce: [u8; 32],
+        hedg_ad: &[u8; 48],
+        uptime_secs: u64,
+        rtc_now: Option<u64>,
+        cert_out: &mut [u8],
+    ) -> Result<(usize, u64), HwcaError> {
+        if !self.crypto.validate_ed25519_pubkey(&user_ed25519_pub) {
+            return Err(HwcaError::InvalidPublicKey);
+        }
+        if valid_after == 0 || valid_before == u64::MAX || valid_before <= valid_after {
+            return Err(HwcaError::InvalidValidityWindow);
+        }
+        if (valid_before - valid_after) > SshPrincipal::SshDev.max_ttl_secs() {
+            return Err(HwcaError::TtlExceedsPolicy);
+        }
+        if let Some(now) = rtc_now {
+            if valid_after.abs_diff(now) > MAX_CLOCK_SKEW_SECS {
+                return Err(HwcaError::ClockSkewExceeded);
+            }
+        }
+
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        if let Some(prev) = a.last_dev_ssh_uptime {
+            if uptime_secs < prev || (uptime_secs - prev) < MIN_DEV_SSH_ISSUE_INTERVAL_SECS {
+                return Err(HwcaError::RateLimited);
+            }
+        }
+
+        let next_seq = a
+            .dev_ssh_session_seq
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        let serial =
+            (1u64 << 63) | (((a.hot.boot_epoch as u64) & 0x7FFF_FFFF) << 32) | (next_seq as u64);
+
+        let tbs_len = ssh_cert::encode_ssh_cert_tbs(
+            &cert_nonce,
+            &user_ed25519_pub,
+            serial,
+            SshPrincipal::SshDev,
+            valid_after,
+            valid_before,
+            &a.cached_ssh_pub,
+            None,
+            cert_out,
+        )?;
+        if tbs_len.saturating_add(MAX_SSH_P384_SIG_OVERHEAD) > cert_out.len() {
+            zeroize_bytes(&mut cert_out[..tbs_len]);
+            return Err(HwcaError::EncodeBufferTooSmall);
+        }
+
+        // Advance RAM seq & rate-limit timestamp BEFORE signing (zero RRAM wear!).
+        a.dev_ssh_session_seq = next_seq;
+        a.last_dev_ssh_uptime = Some(uptime_secs);
+
+        let ca_sig = match self.crypto.sign_p384_ca(
+            &a.secrets.ssh_ca_secret,
+            &a.cached_ssh_pub,
+            &cert_out[..tbs_len],
+            hedg_ad,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                zeroize_bytes(&mut cert_out[..tbs_len]);
+                return Err(e);
+            }
+        };
+        let total_len = match ssh_cert::append_ssh_p384_signature(cert_out, tbs_len, &ca_sig) {
+            Ok(n) => n,
+            Err(e) => {
+                zeroize_bytes(cert_out);
+                return Err(e);
+            }
+        };
+        Ok((total_len, serial))
     }
 
     /// Generate a DER PKCS#10 CSR for the on-chip P-384 TLS Intermediate CA key (PROD_LOCK gated).
@@ -3289,5 +3394,115 @@ mod tests {
             core.verify_admin_assertion(nid4, 0, &ad, &sig4_rs, action, 131),
             Err(HwcaError::SignCountRollback)
         );
+    }
+
+    #[test]
+    fn sign_dev_ssh_enforces_ssh_dev_only_ttl_rate_limit_and_ssh_keygen() {
+        let mut core = make_initialized_core();
+        // Valid RFC 8032 Ed25519 test vector public key.
+        let user_pub: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ];
+        let mut cert_out = [0u8; 1024];
+
+        // 1. TTL > 7d MUST fail with TtlExceedsPolicy.
+        assert_eq!(
+            core.sign_dev_ssh(
+                user_pub,
+                1_700_000_000,
+                1_700_604_801,
+                [0x11u8; 32],
+                &[0x22u8; 48],
+                100,
+                Some(1_700_000_000),
+                &mut cert_out,
+            ),
+            Err(HwcaError::TtlExceedsPolicy)
+        );
+
+        // 2. Valid 7d ssh-dev cert succeeds with high-bit disjoint serial and ZERO Hot Ring writes.
+        let hot_gen_before = core.status().hot_generation;
+        let (cert_len, serial1) = core
+            .sign_dev_ssh(
+                user_pub,
+                1_700_000_000,
+                1_700_604_800,
+                [0x33u8; 32],
+                &[0x44u8; 48],
+                100,
+                Some(1_700_000_000),
+                &mut cert_out,
+            )
+            .unwrap();
+        assert!((serial1 & (1u64 << 63)) != 0);
+        assert_eq!(core.status().hot_generation, hot_gen_before);
+
+        // Verify with real `ssh-keygen -L` if available: strictly `ssh-dev`,
+        // `permit-port-forwarding` + `permit-pty` only (no agent/X11/user-rc).
+        if let Ok(tmp) = fs::canonicalize("/tmp") {
+            let p = tmp.join("hwca-dev-ssh-test-cert.pub");
+            let line = std::format!(
+                "ssh-ed25519-cert-v01@openssh.com {} hwca#{}\n",
+                base64_std(&cert_out[..cert_len]),
+                serial1
+            );
+            fs::write(&p, line).unwrap();
+            if let Ok(out) = Command::new("ssh-keygen")
+                .args(["-L", "-f"])
+                .arg(&p)
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "ssh-keygen -L failed: {}",
+                    std::string::String::from_utf8_lossy(&out.stderr)
+                );
+                let txt = std::string::String::from_utf8_lossy(&out.stdout);
+                assert!(txt.contains("ssh-dev"), "expected ssh-dev in:\n{txt}");
+                assert!(!txt.contains("ssh-home") && !txt.contains("ssh-prod"));
+                assert!(
+                    txt.contains("permit-port-forwarding"),
+                    "expected permit-port-forwarding in:\n{txt}"
+                );
+                assert!(txt.contains("permit-pty"), "expected permit-pty in:\n{txt}");
+                assert!(!txt.contains("permit-agent-forwarding"));
+                assert!(!txt.contains("permit-X11-forwarding"));
+                assert!(!txt.contains("permit-user-rc"));
+                assert!(!txt.contains("source-address"));
+            }
+            let _ = fs::remove_file(&p);
+        }
+
+        // 3. Immediate second request (< 10s uptime) MUST fail with RateLimited.
+        assert_eq!(
+            core.sign_dev_ssh(
+                user_pub,
+                1_700_000_005,
+                1_700_604_805,
+                [0x55u8; 32],
+                &[0x66u8; 48],
+                105,
+                Some(1_700_000_005),
+                &mut cert_out,
+            ),
+            Err(HwcaError::RateLimited)
+        );
+
+        // 4. After >= 10s uptime, second request succeeds with bumped serial.
+        let (_len2, serial2) = core
+            .sign_dev_ssh(
+                user_pub,
+                1_700_000_010,
+                1_700_604_810,
+                [0x77u8; 32],
+                &[0x88u8; 48],
+                110,
+                Some(1_700_000_010),
+                &mut cert_out,
+            )
+            .unwrap();
+        assert_eq!(serial2, serial1 + 1);
     }
 }

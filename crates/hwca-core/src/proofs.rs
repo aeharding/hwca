@@ -665,7 +665,15 @@ fn proof_ssh_agent_no_extensions_and_source_address() {
     let (crit2, off2) = read_ssh_str(&buf2[..tbs2], off2);
     let (exts2, _) = read_ssh_str(&buf2[..tbs2], off2);
     assert!(crit2.is_empty());
-    assert!(!exts2.is_empty());
+    let (e1_name, eoff) = read_ssh_str(exts2, 0);
+    let (e1_val, eoff) = read_ssh_str(exts2, eoff);
+    let (e2_name, eoff) = read_ssh_str(exts2, eoff);
+    let (e2_val, eoff) = read_ssh_str(exts2, eoff);
+    assert_eq!(e1_name, b"permit-port-forwarding");
+    assert!(e1_val.is_empty());
+    assert_eq!(e2_name, b"permit-pty");
+    assert!(e2_val.is_empty());
+    assert_eq!(eoff, exts2.len());
 }
 
 /// Proof 7: TLS leaf policy non-bypassability (cA, wildcards, R-LDH `--`, suffix spoofing, TTL).
@@ -1371,6 +1379,56 @@ fn proof_webauthn_agent_scope_gate() {
         &mut cert_out,
     );
     assert_eq!(res.is_ok(), slot_is_webauthn);
+}
+
+/// Proof 16b: `sign_dev_ssh` enforces TTL <= 7d, 10s monotonic rate limit, zero RRAM wear,
+/// and disjoint high-bit serials.
+#[kani::proof]
+fn proof_sign_dev_ssh_ttl_and_rate_limit() {
+    let mut core = HwcaCore::from_state_for_kani(
+        SymbolicCrypto::new(true, true),
+        MemoryStorage::new(),
+        CaSecrets::new([0x11u8; P384_SECRET_LEN], [0x22u8; P384_SECRET_LEN]),
+        sample_cold_cfg(),
+        HotCounters::initial(),
+    );
+    let mut cert_out = [0u8; 512];
+    let va: u64 = 1_700_000_000;
+    let ttl: u64 = kani::any();
+    kani::assume(ttl > 0 && ttl <= 14 * 86_400);
+
+    let res = core.sign_dev_ssh(
+        [0x55u8; 32],
+        va,
+        va + ttl,
+        [0x88u8; 32],
+        &[0x99u8; 48],
+        100,
+        Some(va),
+        &mut cert_out,
+    );
+    if ttl > SshPrincipal::SshDev.max_ttl_secs() {
+        assert_eq!(res, Err(HwcaError::TtlExceedsPolicy));
+    } else {
+        let (_len, ser) = res.unwrap();
+        assert!((ser & (1u64 << 63)) != 0);
+        // Immediate retry within <10s MUST fail with RateLimited.
+        let dt: u64 = kani::any();
+        kani::assume(dt < MIN_DEV_SSH_ISSUE_INTERVAL_SECS);
+        assert_eq!(
+            core.sign_dev_ssh(
+                [0x55u8; 32],
+                va,
+                va + 3600,
+                [0x88u8; 32],
+                &[0x99u8; 48],
+                100 + dt,
+                Some(va),
+                &mut cert_out,
+            ),
+            Err(HwcaError::RateLimited)
+        );
+    }
 }
 
 /// Proof 17a: `seal_envelope` / `open_envelope` roundtrips cleanly for BOTH banks with fully

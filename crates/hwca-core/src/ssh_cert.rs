@@ -197,11 +197,14 @@ pub fn encode_ssh_cert_tbs(
     }
 
     // extensions (sorted lexicographically per PROTOCOL.certkeys):
-    // Human principals receive strictly `permit-pty` only (zero forwarding, zero user-rc).
+    // Human principals receive `permit-port-forwarding` + `permit-pty` (supports local/Unix socket
+    // forwarding such as Heeler/herdr & `ssh -L`, while still blocking agent/X11/user-rc).
     // Agent principals strictly receive ZERO extensions.
-    let mut ext_buf = [0u8; 64];
+    let mut ext_buf = [0u8; 96];
     let mut ew = Writer::new(&mut ext_buf);
     if !is_agent {
+        ew.write_string(b"permit-port-forwarding")?;
+        ew.write_string(&[])?;
         ew.write_string(b"permit-pty")?;
         ew.write_string(&[])?;
     }
