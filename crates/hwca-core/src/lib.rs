@@ -3211,9 +3211,19 @@ mod tests {
         assert!(core.is_sealed());
 
         // Cannot revoke or overwrite the last remaining DirectCtap2 key while sealed!
-        assert_eq!(core.revoke_yubikey(ProdLock::Arm, 0), Err(HwcaError::InvalidConfig));
         assert_eq!(
-            core.enroll_yubikey_scoped(ProdLock::Arm, 0, yk2_pub, 1, false, KeyScope::WebAuthnAgent),
+            core.revoke_yubikey(ProdLock::Arm, 0),
+            Err(HwcaError::InvalidConfig)
+        );
+        assert_eq!(
+            core.enroll_yubikey_scoped(
+                ProdLock::Arm,
+                0,
+                yk2_pub,
+                1,
+                false,
+                KeyScope::WebAuthnAgent
+            ),
             Err(HwcaError::InvalidConfig)
         );
 
