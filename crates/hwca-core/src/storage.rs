@@ -29,6 +29,7 @@ const FLAG_HAS_IPV4_CIDR: u32 = 4;
 const FLAG_HAS_IPV6_CIDR: u32 = 8;
 const FLAG_HAS_AGENT_SRC_CIDR: u32 = 16;
 const FLAG_HAS_WEBAUTHN_ORIGIN: u32 = 32;
+const FLAG_SEALED: u32 = 64;
 const COLD_INTEGRITY_DOMAIN: &[u8] = b"hwca-cold-v3";
 
 pub const HOT_SLOT_SIZE: usize = 64;
@@ -115,6 +116,9 @@ pub struct ColdConfig {
     pub webauthn_origin: [u8; MAX_CONFIG_STR_LEN],
     pub webauthn_origin_len: u8,
     pub pinned_keys: [PinnedKeySlot; MAX_PINNED_KEYS],
+    /// When `true`, unauthenticated provisioning is permanently disabled; all post-seal
+    /// admin mutations require a fresh nonce + enrolled `DirectCtap2` YubiKey `ES384` assertion.
+    pub sealed: bool,
 }
 
 impl ColdConfig {
@@ -255,6 +259,20 @@ pub fn encode_cold_slot<C: CryptoBackend>(
     }
     if cfg.webauthn_origin_len > 0 {
         flags |= FLAG_HAS_WEBAUTHN_ORIGIN;
+    }
+    if cfg.sealed {
+        let mut has_ctap2 = false;
+        let mut k = 0usize;
+        while k < MAX_PINNED_KEYS {
+            if cfg.pinned_keys[k].active && cfg.pinned_keys[k].scope == KeyScope::DirectCtap2 {
+                has_ctap2 = true;
+            }
+            k += 1;
+        }
+        if !has_ctap2 {
+            return Err(HwcaError::StorageCorrupt);
+        }
+        flags |= FLAG_SEALED;
     }
 
     *out = [0u8; COLD_SLOT_SIZE];
@@ -476,6 +494,21 @@ pub fn decode_cold_slot<C: CryptoBackend>(
         0
     };
 
+    let sealed = (flags & FLAG_SEALED) != 0;
+    if sealed {
+        let mut has_ctap2 = false;
+        let mut k = 0usize;
+        while k < MAX_PINNED_KEYS {
+            if pinned_keys[k].active && pinned_keys[k].scope == KeyScope::DirectCtap2 {
+                has_ctap2 = true;
+            }
+            k += 1;
+        }
+        if !has_ctap2 {
+            return Err(HwcaError::StorageCorrupt);
+        }
+    }
+
     // Only copy secret scalars AFTER all validation has succeeded!
     let mut ssh_ca_secret = [0u8; P384_SECRET_LEN];
     ssh_ca_secret.copy_from_slice(&raw[40..88]);
@@ -506,6 +539,7 @@ pub fn decode_cold_slot<C: CryptoBackend>(
         webauthn_origin,
         webauthn_origin_len,
         pinned_keys,
+        sealed,
     };
     Ok((secrets, cfg))
 }

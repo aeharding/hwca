@@ -43,6 +43,19 @@ class TestYubikeyHwca(unittest.TestCase):
         ).digest()
         self.assertEqual(h_ssh, expected)
 
+        # Verify exact domain + layout match with `hwca_core::compute_admin_challenge_hash`.
+        action = "hwca-revoke 1"
+        h_admin = yubikey_hwca.compute_admin_challenge_hash_v2("ca.home.arpa", nonce, action)
+        expected_admin = hashlib.sha256(
+            b"hwca-v2:admin:es384"
+            + hashlib.sha256(b"ca.home.arpa").digest()
+            + nonce
+            + struct.pack(">H", len(action.encode("ascii")))
+            + action.encode("ascii")
+        ).digest()
+        self.assertEqual(h_admin, expected_admin)
+        self.assertNotEqual(h_admin, h_ssh)
+
     def test_strict_openssh_ed25519_parser(self) -> None:
         raw_pk = bytes(range(1, 33))
         blob = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + raw_pk

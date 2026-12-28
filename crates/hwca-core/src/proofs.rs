@@ -290,6 +290,7 @@ fn sample_cold_cfg() -> ColdConfig {
         webauthn_origin: [0u8; MAX_CONFIG_STR_LEN],
         webauthn_origin_len: 0,
         pinned_keys: [PinnedKeySlot::empty(); MAX_PINNED_KEYS],
+        sealed: false,
     }
 }
 

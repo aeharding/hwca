@@ -14,16 +14,16 @@
 //!   60 s Protocol v2 SSH nonce expiry, 10 s TLS rate limiting, and 10 s cold-boot TLS cooldown.
 //!   (PL031 RTC is intentionally not used because Baochip-1x clocks it at 1/1024 s / ~760 Hz on
 //!   Dabao's internal LPO RC.)
-//! - **Bootloader Posture Enforcement:** Reads `BootWaitCoding` from Baochip-1x one-way counters.
-//!   Refuses SSH and TLS signing when `BootWaitCoding::Enable` unless `ProdLock::Arm` is asserted
-//!   (prevents a compromised USB host from power-cycling into `boot1` in production).
-//! - **Physical `PROD_LOCK` (`PB1`, Dabao Pin 29):**
-//!   - Default (`bare-jumper`): internal pull-up ENABLED; open/HIGH = `Lock`, jumpered to Pin 28
-//!     `GND` (LOW) = `Arm`.
-//!   - Feature `carrier-v16`: Carrier PCB Rev v1.6 `SW1` SPDT with external 100k pull-down;
-//!     internal pull-up DISABLED; LOW = `Lock`, HIGH = `Arm`.
-//!   - Clears `SFR_PIOSEL` bit 1 (`PB1`), settles >=10 ms at boot, re-asserts pin config before
-//!     sampling, and requires 16/16 timer+jitter-spaced samples plus an independent post-check.
+//! - **Zero-Jumper Sealed + YubiKey-Authenticated Admin:**
+//!   - While unsealed AND `BootWaitCoding::Enable` (initial provisioning / recovery mode):
+//!     admin mutations are allowed without a physical GPIO jumper.
+//!   - Once `hwca-seal` is burned into Cold A/B (`FLAG_SEALED`), OR once `BootWaitCoding::Disable`:
+//!     all unauthenticated admin mutations are permanently refused (`ProdLock::Lock`), even if
+//!     `bootwait` is later re-enabled. Every post-seal admin mutation MUST pass through
+//!     `hwca-admin` with a fresh TRNG nonce and an enrolled `DirectCtap2` YubiKey `ES384`
+//!     PIN+touch assertion (binding `rp_id_hash || nonce || inner_cmd`).
+//!   - Once sealed, SSH and TLS signing are refused while `BootWaitCoding::Enable`
+//!     (`ERR BootWaitEnabled`) until `bootwait disable` is set in `boot1`.
 //! - **Power-Loss-Safe Split Cold A/B + 16-Slot Hot Ring RRAM Persistence:**
 //!   - Cold Bank A: offset `0x3B_E000` (`0x603B_E000..0x603B_E400`, 1024 B)
 //!   - Cold Bank B: offset `0x3B_F000` (`0x603B_F000..0x603B_F400`, 1024 B)
@@ -45,18 +45,11 @@
 compile_error!("hwca production firmware forbids debug, selftest, redteam, or verilator features");
 
 use alloc::string::String;
-#[cfg(feature = "collateral-wrap")]
-use bao1x_api::offsets::PartitionAccess;
+use bao1x_api::offsets::SlotIndex;
 #[cfg(feature = "collateral-wrap")]
 use bao1x_api::COLLATERAL_SECRET;
-use bao1x_api::{
-    BootWaitCoding, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue, COLLATERAL_PUBLIC,
-    OEM_MODE, UUID,
-};
-#[cfg(feature = "collateral-wrap")]
-use bao1x_hal::acram::AccessSettings;
+use bao1x_api::{BootWaitCoding, COLLATERAL_PUBLIC, OEM_MODE, UUID};
 use bao1x_hal::acram::{OneWayCounter, SlotManager};
-use bao1x_hal::iox::Iox;
 use bao1x_hal::rram::Reram;
 use bao1x_hal::sce::trng::{Analog, Config, EntropySource, Status};
 use base64::{engine::general_purpose, Engine as _};
@@ -86,10 +79,6 @@ use hwca_core::{
 use sha2::Sha384;
 use utralib::{utra, CSR};
 use zeroize::Zeroizing;
-
-/// Dabao physical `PROD_LOCK` pin: Pin 29 = `PB1` (directly adjacent to Pin 28 = `GND`).
-const PROD_LOCK_PORT: IoxPort = IoxPort::PB;
-const PROD_LOCK_PIN: u8 = 1;
 
 /// Dedicated split Cold A/B + Hot 16-slot Ring RRAM offsets (relative to `HW_RERAM_MEM = 0x6000_0000`).
 /// Safely outside `boot0`/`boot1`/`baremetal` (`0x6000_0000..0x600A_0000`) and outside
@@ -204,6 +193,19 @@ fn read_trng_raw_word_checked(csr: &CSR<u32>) -> Result<u32, HwcaError> {
     Ok(word)
 }
 
+#[allow(unsafe_code)]
+fn read_acram_slot_unchecked<'a>(slot_mgr: &'a SlotManager, slot: &SlotIndex) -> &'a [u8] {
+    // SAFETY: On Baochip-1x (`rrc.sv:815`), `PM_CFGD_REGION` (`0x603D_C000..0x603D_FFFF`, read by
+    // `SlotManager::get_acl` / `SlotManager::read`) is hardware-restricted to `Boot0`/`Boot1`
+    // only; reading it from `Fw0` forces `hrdata = 0` and latches `SFR_RRCFR[3]`
+    // (`cfg_access_error` -> `rrcnmi` -> `IRQARRAY13` bit 0). `SlotManager::read_unchecked` reads
+    // `DATA_SLOT_START` (`0x603E_0000`) directly while the silicon RRC (`rrc.sv:722`) still
+    // enforces each slot's hardware ACL (`Fw0`, `core_rd_dis`, `vex_mm`) on every read. All
+    // callers pass valid static `bao1x_api` slot constants (`UUID`, `COLLATERAL_PUBLIC`,
+    // `COLLATERAL_SECRET`).
+    unsafe { slot_mgr.read_unchecked(slot) }
+}
+
 /// Baochip-1x internal RRAM driver for Cold A/B banks and the 16-slot Hot Circular Ring.
 ///
 /// When built with `--features collateral-wrap`, Cold A/B banks (`0x603B_E000` / `0x603B_F000`)
@@ -235,12 +237,15 @@ impl Bao1xRramStorage {
         // stale Boot1-mode zero line can persist across the boot1 -> baremetal transition.
         bao1x_hal::cache_flush();
 
-        // Verify hardware Coreuser isolation lock (`PROTECT=1`, `ENABLE=1`, `INVERT_PRIV=0`) and
-        // RRC security mode before trusting COLLATERAL_SECRET.
+        // Verify hardware Coreuser isolation lock (`PROTECT=1`, `ENABLE=1`, `INVERT_PRIV=0`,
+        // `LUT7=0 -> Fw0`) and RRC security mode before trusting COLLATERAL_SECRET.
         let cu = CSR::new(utra::coreuser::HW_COREUSER_BASE as *mut u32);
         if cu.rf(utra::coreuser::PROTECT_PROTECT) != 1
             || cu.rf(utra::coreuser::CONTROL_ENABLE) != 1
             || cu.rf(utra::coreuser::CONTROL_INVERT_PRIV) != 0
+            || cu.rf(utra::coreuser::MAP_HI_LUT7) != 0
+            || cu.rf(utra::coreuser::USERVALUE_USER7)
+                != bao1x_hal::coreuser::CoreuserId::Fw0.as_dense()
         {
             return Err(HwcaError::StorageIoError);
         }
@@ -257,21 +262,11 @@ impl Bao1xRramStorage {
             return Err(HwcaError::StorageIoError);
         }
         let slot_mgr = SlotManager::new();
-        let AccessSettings::Data(sa) = slot_mgr
-            .get_acl(&COLLATERAL_SECRET)
-            .map_err(|_| HwcaError::StorageIoError)?;
-        if sa.get_partition_access() != PartitionAccess::Fw0 {
-            return Err(HwcaError::StorageIoError);
-        }
-        let pub_bytes = slot_mgr
-            .read(&COLLATERAL_PUBLIC)
-            .map_err(|_| HwcaError::StorageIoError)?;
+        let pub_bytes = read_acram_slot_unchecked(&slot_mgr, &COLLATERAL_PUBLIC);
         if pub_bytes.len() != 32 || is_blank_bytes(pub_bytes) {
             return Err(HwcaError::StorageIoError);
         }
-        let sec_bytes = slot_mgr
-            .read(&COLLATERAL_SECRET)
-            .map_err(|_| HwcaError::StorageIoError)?;
+        let sec_bytes = read_acram_slot_unchecked(&slot_mgr, &COLLATERAL_SECRET);
         if sec_bytes.len() != COLLATERAL_KEY_LEN
             || is_blank_bytes(sec_bytes)
             || sec_bytes.chunks_exact(32).any(is_blank_bytes)
@@ -297,9 +292,7 @@ impl Bao1xRramStorage {
         // Mix chip UUID, hardware ticktimer, and prior bank bytes (defense-in-depth against
         // cross-reboot nonce reuse) alongside 16 BUFREADY-gated, health-tested RO-TRNG words.
         let slot_mgr = SlotManager::new();
-        if let Ok(raw_uuid) = slot_mgr.read(&UUID) {
-            h.update(raw_uuid);
-        }
+        h.update(read_acram_slot_unchecked(&slot_mgr, &UUID));
         let tt = CSR::new(utra::ticktimer::HW_TICKTIMER_BASE as *mut u32);
         h.update(tt.r(utra::ticktimer::TIME0).to_le_bytes());
         h.update(tt.r(utra::ticktimer::TIME1).to_le_bytes());
@@ -526,10 +519,9 @@ impl Bao1xTrng {
 
         let mut chip_uuid = [0u8; 32];
         let slot_mgr = SlotManager::new();
-        if let Ok(raw_uuid) = slot_mgr.read(&UUID) {
-            let n = raw_uuid.len().min(32);
-            chip_uuid[..n].copy_from_slice(&raw_uuid[..n]);
-        }
+        let raw_uuid = read_acram_slot_unchecked(&slot_mgr, &UUID);
+        let n = raw_uuid.len().min(32);
+        chip_uuid[..n].copy_from_slice(&raw_uuid[..n]);
 
         let mut this = Self {
             csr,
@@ -719,7 +711,6 @@ fn wipe_ram_and_hw_reset() -> ! {
 pub struct DabaoHwca {
     trng: Bao1xTrng,
     uptime: TickTimerUptime,
-    iox: Iox,
     core: Option<HwcaCore<Bao1xCrypto, Bao1xRramStorage>>,
     storage_corrupt: bool,
     collateral_err: bool,
@@ -732,12 +723,6 @@ impl DabaoHwca {
     pub fn new() -> Self {
         let trng = Bao1xTrng::new();
         let uptime = TickTimerUptime::new();
-        let iox = Iox::new(utra::iox::HW_IOX_BASE as *mut u32);
-
-        Self::configure_prod_lock_pin(&iox);
-        // Allow >=10 ms RC pull-up/pull-down settle time after pin configuration.
-        crate::platform::delay(10);
-
         let bootwait_enabled = Self::query_bootwait_enabled();
 
         // Check hardware COLLATERAL_SECRET status ONCE at boot so unauthenticated `hwca-info`
@@ -755,7 +740,6 @@ impl DabaoHwca {
         Self {
             trng,
             uptime,
-            iox,
             core,
             storage_corrupt,
             collateral_err,
@@ -785,62 +769,27 @@ impl DabaoHwca {
         }
     }
 
-    fn configure_prod_lock_pin(iox: &Iox) {
-        // Explicitly disconnect PB1 from BIO mux (`SFR_PIOSEL` bit 1) before GPIO setup.
-        iox.unset_bio_bit_from_port_and_pin(PROD_LOCK_PORT, PROD_LOCK_PIN);
-
-        #[cfg(not(feature = "carrier-v16"))]
-        let pull_up = IoxEnable::Enable;
-        #[cfg(feature = "carrier-v16")]
-        let pull_up = IoxEnable::Disable;
-
-        iox.setup_pin(
-            PROD_LOCK_PORT,
-            PROD_LOCK_PIN,
-            Some(IoxDir::Input),
-            Some(IoxFunction::Gpio),
-            Some(IoxEnable::Enable), // Schmitt trigger
-            Some(pull_up),
-            None,
-            None,
-        );
+    fn is_sealed(&self) -> bool {
+        self.core.as_ref().map(|c| c.is_sealed()).unwrap_or(false)
     }
 
-    #[inline]
-    fn pin_is_armed(val: IoxValue) -> bool {
-        #[cfg(not(feature = "carrier-v16"))]
-        {
-            val == IoxValue::Low
-        }
-        #[cfg(feature = "carrier-v16")]
-        {
-            val == IoxValue::High
-        }
-    }
-
-    /// Fail-closed debounced read of physical `PROD_LOCK` (`PB1`).
-    /// Re-asserts pin configuration, samples 16 times across ~32 ms with TRNG jitter, and
-    /// performs an independent post-check. Returns `Arm` ONLY if every check agrees.
-    fn read_prod_lock(&mut self) -> ProdLock {
-        Self::configure_prod_lock_pin(&self.iox);
-        let mut armed_count = 0u32;
-        for _ in 0..16 {
-            if Self::pin_is_armed(self.iox.get_gpio_pin(PROD_LOCK_PORT, PROD_LOCK_PIN)) {
-                armed_count += 1;
-            }
-            crate::platform::delay(2);
-            // Random jitter defends against deterministic EMFI/clock-glitch timing.
-            let jitter = self.trng.read_raw_word().unwrap_or(0x17) & 0x3F;
-            for _ in 0..(16 + jitter) {
-                core::hint::spin_loop();
-            }
-        }
-        let post_ok = Self::pin_is_armed(self.iox.get_gpio_pin(PROD_LOCK_PORT, PROD_LOCK_PIN));
-        if armed_count == 16 && post_ok {
+    /// Zero-jumper admin lock state for unauthenticated commands.
+    ///
+    /// - While unsealed AND `bootwait == ENABLED` (provisioning mode): returns `ProdLock::Arm`.
+    /// - Once `hwca-seal` is burned into Cold A/B (`FLAG_SEALED`), OR once `bootwait == DISABLED`:
+    ///   ALWAYS returns `ProdLock::Lock`. Post-seal admin mutations MUST authenticate via
+    ///   `hwca-admin` with an enrolled `DirectCtap2` YubiKey `ES384` PIN+touch assertion.
+    fn unauthenticated_admin_lock(&mut self) -> ProdLock {
+        self.bootwait_enabled = Self::query_bootwait_enabled();
+        if self.bootwait_enabled && !self.is_sealed() {
             ProdLock::Arm
         } else {
             ProdLock::Lock
         }
+    }
+
+    fn admin_lock_for(&mut self, verified_admin: Option<ProdLock>) -> ProdLock {
+        verified_admin.unwrap_or_else(|| self.unauthenticated_admin_lock())
     }
 
     fn hex_string(bytes: &[u8]) -> String {
@@ -856,11 +805,10 @@ impl DabaoHwca {
         alloc::format!("ecdsa-sha2-nistp384 {} hwca-ssh-ca-p384", b64)
     }
 
-    /// Enforce that production signing is refused when `BootWaitCoding::Enable` unless
-    /// `PROD_LOCK` is physically armed (allows bench bring-up, blocks locked USB-host attack).
+    /// Enforce that production signing is refused when `BootWaitCoding::Enable` once sealed
+    /// (allows pre-seal bench/ceremony bring-up, blocks locked USB-host `boot1` attack).
     fn check_signing_posture(&mut self) -> Result<ProdLock, &'static str> {
-        let lock = self.read_prod_lock();
-        self.bootwait_enabled = Self::query_bootwait_enabled();
+        let lock = self.unauthenticated_admin_lock();
         if self.bootwait_enabled && lock != ProdLock::Arm {
             return Err("BootWaitEnabled");
         }
@@ -868,12 +816,107 @@ impl DabaoHwca {
     }
 
     pub fn handle_line(&mut self, line: &str) -> bool {
+        self.handle_line_inner(line, None)
+    }
+
+    fn handle_line_inner(&mut self, line: &str, verified_admin: Option<ProdLock>) -> bool {
         let mut it = line.split_ascii_whitespace();
         let Some(cmd) = it.next() else {
             return true;
         };
         if !cmd.starts_with("hwca-") {
             return false;
+        }
+
+        if cmd == "hwca-admin" {
+            // Forbid recursive hwca-admin wrapping.
+            if verified_admin.is_some() {
+                crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                return true;
+            }
+            if !self.check_storage_ready() {
+                return true;
+            }
+            if !self.trng.healthy {
+                crate::println!("ERR TrngFault");
+                return true;
+            }
+            let (Some(a0), Some(a1), Some(a2), Some(a3)) =
+                (it.next(), it.next(), it.next(), it.next())
+            else {
+                crate::println!(
+                    "ERR usage: hwca-admin <nonce_id> <slot> <auth_data_hex_74> <p384_sig_rs_hex_192> <inner_cmd...>"
+                );
+                return true;
+            };
+            let Some(inner_bytes) = Self::tail_after_tokens(line, 5) else {
+                crate::println!(
+                    "ERR usage: hwca-admin <nonce_id> <slot> <auth_data_hex_74> <p384_sig_rs_hex_192> <inner_cmd...>"
+                );
+                return true;
+            };
+            let Ok(inner_cmd) = core::str::from_utf8(inner_bytes) else {
+                crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                return true;
+            };
+            // Strict allowlist of administrative mutations permitted via hwca-admin.
+            let inner_op = inner_cmd.split_ascii_whitespace().next().unwrap_or("");
+            if !matches!(
+                inner_op,
+                "hwca-enroll"
+                    | "hwca-revoke"
+                    | "hwca-set-policy"
+                    | "hwca-config"
+                    | "hwca-set-ski"
+                    | "hwca-tls-csr"
+                    | "hwca-wipe"
+                    | "hwca-reset"
+                    | "hwca-seal"
+            ) {
+                crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                return true;
+            }
+            let Ok(nonce_id) = parse_u32_dec(a0.as_bytes()) else {
+                crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                return true;
+            };
+            let Ok(slot) = parse_usize_dec(a1.as_bytes()) else {
+                crate::println!("ERR {:?}", HwcaError::BadWireCommand);
+                return true;
+            };
+            let mut auth_buf = [0u8; 64];
+            let auth_len = match decode_hex_var(a2.as_bytes(), &mut auth_buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+            };
+            let mut sig_rs = [0u8; P384_SIG_LEN];
+            if let Err(e) = decode_hex_exact(a3.as_bytes(), &mut sig_rs) {
+                crate::println!("ERR {:?}", e);
+                return true;
+            }
+            let up = self.uptime.uptime_secs();
+            let Some(core) = self.core.as_mut() else {
+                crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                return true;
+            };
+            let admin_lock = match core.verify_admin_assertion(
+                nonce_id,
+                slot,
+                &auth_buf[..auth_len],
+                &sig_rs,
+                inner_bytes,
+                up,
+            ) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    crate::println!("ERR {:?}", e);
+                    return true;
+                }
+            };
+            return self.handle_line_inner(inner_cmd, Some(admin_lock));
         }
 
         // Collect up to 10 fixed token slices on the stack (zero heap Vec<String> churn!).
@@ -892,40 +935,38 @@ impl DabaoHwca {
 
         match cmd {
             "hwca-info" => {
-                let lock = self.read_prod_lock();
-                self.bootwait_enabled = Self::query_bootwait_enabled();
+                let lock = self.unauthenticated_admin_lock();
+                let sealed = self.is_sealed();
                 let up = self.uptime.uptime_secs();
                 crate::println!(
                     "HWCA_VERSION hwca-dabao/0.4.0 (kani-verified, P-384/SHA-384, Protocol-v2, Multi-SAN/IP-CIDR/RSA-Leaf, WebAuthn-Agent, Cold-A/B+Hot-Ring)"
                 );
-                #[cfg(not(feature = "carrier-v16"))]
-                crate::println!(
-                    "PROD_LOCK {}",
-                    match lock {
-                        ProdLock::Lock => "LOCK (bare-jumper: PB1=HIGH, jumper open)",
-                        ProdLock::Arm => "ARM (bare-jumper: PB1=LOW, Pin 28-29 jumpered)",
-                    }
-                );
-                #[cfg(feature = "carrier-v16")]
-                crate::println!(
-                    "PROD_LOCK {}",
-                    match lock {
-                        ProdLock::Lock => "LOCK (carrier-v16: PB1=LOW, SW1 locked)",
-                        ProdLock::Arm => "ARM (carrier-v16: PB1=HIGH, SW1 armed)",
-                    }
-                );
+                if sealed {
+                    crate::println!(
+                        "PROD_LOCK SEALED (zero-jumper: post-seal admin requires enrolled CTAP2 YubiKey ES384)"
+                    );
+                } else if lock == ProdLock::Arm {
+                    crate::println!(
+                        "PROD_LOCK UNSEALED (provisioning mode: bootwait=ENABLED; run 'hwca-seal' after enroll)"
+                    );
+                } else {
+                    crate::println!(
+                        "PROD_LOCK LOCK (bootwait=DISABLED while unsealed; admin refused)"
+                    );
+                }
+                crate::println!("ADMIN_SEALED {}", if sealed { "true" } else { "false" });
                 if self.bootwait_enabled {
                     crate::println!(
-                        "BOOTWAIT ENABLED (WARNING: run 'bootwait disable' in boot1 before production; locked signing refused)"
+                        "BOOTWAIT ENABLED (WARNING: run 'bootwait disable' in boot1 before production; sealed signing refused)"
                     );
                 } else {
                     crate::println!("BOOTWAIT DISABLED (production secure boot)");
                 }
                 let oem_mode = OneWayCounter::new().get(OEM_MODE).unwrap_or(0);
-                let col_pub_ok = SlotManager::new()
-                    .read(&COLLATERAL_PUBLIC)
-                    .map(|b| b.len() == 32 && !hwca_core::storage::is_blank_bytes(b))
-                    .unwrap_or(false);
+                let slot_mgr = SlotManager::new();
+                let col_pub = read_acram_slot_unchecked(&slot_mgr, &COLLATERAL_PUBLIC);
+                let col_pub_ok =
+                    col_pub.len() == 32 && !hwca_core::storage::is_blank_bytes(col_pub);
                 #[cfg(feature = "collateral-wrap")]
                 {
                     crate::println!(
@@ -948,13 +989,13 @@ impl DabaoHwca {
 
                 if self.collateral_err {
                     crate::println!(
-                        "STATE COLLATERAL_UNAVAILABLE (hardware COLLATERAL_SECRET erased or custom boot1 missing; do NOT wipe unless re-provisioning — run 'hwca-wipe FORCE' with PROD_LOCK armed)"
+                        "STATE COLLATERAL_UNAVAILABLE (hardware COLLATERAL_SECRET erased or custom boot1 missing; do NOT wipe unless re-provisioning — run 'hwca-wipe FORCE' in provisioning mode)"
                     );
                     return true;
                 }
                 if self.storage_corrupt {
                     crate::println!(
-                        "STATE CORRUPT (arm PROD_LOCK and run 'hwca-wipe CONFIRM' to recover)"
+                        "STATE CORRUPT (run 'hwca-wipe CONFIRM' in provisioning mode to recover)"
                     );
                     return true;
                 }
@@ -965,7 +1006,7 @@ impl DabaoHwca {
                 let st = core.status();
                 if !st.initialized {
                     crate::println!(
-                        "STATE UNINITIALIZED (arm PROD_LOCK and run 'hwca-init')"
+                        "STATE UNINITIALIZED (run 'hwca-init' or 'hwca-init-import' in provisioning mode)"
                     );
                     return true;
                 }
@@ -1055,10 +1096,60 @@ impl DabaoHwca {
                 crate::println!("PINNED_KEYS {}", st.pinned_key_count);
                 true
             }
+            "hwca-seal" => {
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if !self.trng.healthy {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                }
+                if too_many || argc != 0 {
+                    crate::println!("ERR usage: hwca-seal");
+                    return true;
+                }
+                let lock = self.admin_lock_for(verified_admin);
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.seal_admin(lock) {
+                    Ok(admin_keys) => crate::println!(
+                        "OK SEALED admin_keys={} cold_gen={}",
+                        admin_keys,
+                        core.status().cold_generation
+                    ),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
+            "hwca-admin-nonce" => {
+                if !self.check_storage_ready() {
+                    return true;
+                }
+                if too_many || argc != 0 {
+                    crate::println!("ERR usage: hwca-admin-nonce");
+                    return true;
+                }
+                let Ok(nonce) = self.trng.fill_32() else {
+                    crate::println!("ERR TrngFault");
+                    return true;
+                };
+                let up = self.uptime.uptime_secs();
+                let Some(core) = self.core.as_mut() else {
+                    crate::println!("ERR {:?}", HwcaError::StorageCorrupt);
+                    return true;
+                };
+                match core.issue_ssh_nonce(*nonce, up) {
+                    Ok((id, n)) => crate::println!("OK NONCE {} {}", id, Self::hex_string(&n)),
+                    Err(e) => crate::println!("ERR {:?}", e),
+                }
+                true
+            }
             "hwca-wipe" => {
                 if too_many || argc != 1 || (args[0] != "CONFIRM" && args[0] != "FORCE") {
                     crate::println!(
-                        "ERR usage: hwca-wipe CONFIRM|FORCE (requires PROD_LOCK armed)"
+                        "ERR usage: hwca-wipe CONFIRM|FORCE (unsealed provisioning or hwca-admin)"
                     );
                     return true;
                 }
@@ -1066,7 +1157,7 @@ impl DabaoHwca {
                     crate::println!("ERR CollateralUnavailableUseForce");
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 if lock != ProdLock::Arm {
                     crate::println!("ERR {:?}", HwcaError::ProdLocked);
                     return true;
@@ -1114,10 +1205,10 @@ impl DabaoHwca {
             }
             "hwca-reset" => {
                 if too_many || argc != 0 {
-                    crate::println!("ERR usage: hwca-reset (requires PROD_LOCK armed)");
+                    crate::println!("ERR usage: hwca-reset (unsealed provisioning or hwca-admin)");
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 if lock != ProdLock::Arm {
                     crate::println!("ERR {:?}", HwcaError::ProdLocked);
                     return true;
@@ -1137,7 +1228,7 @@ impl DabaoHwca {
                     crate::println!("ERR TrngFault");
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.unauthenticated_admin_lock();
                 if lock != ProdLock::Arm {
                     crate::println!("ERR {:?}", HwcaError::ProdLocked);
                     return true;
@@ -1197,7 +1288,7 @@ impl DabaoHwca {
                     );
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.unauthenticated_admin_lock();
                 if lock != ProdLock::Arm {
                     crate::println!("ERR {:?}", HwcaError::ProdLocked);
                     return true;
@@ -1260,7 +1351,7 @@ impl DabaoHwca {
                     );
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 let ipv4 = if args[0] == "none" {
                     None
                 } else {
@@ -1320,7 +1411,7 @@ impl DabaoHwca {
                     );
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 let Some(cn_bytes) = Self::tail_after_tokens(line, 3) else {
                     crate::println!("ERR {:?}", HwcaError::BadWireCommand);
                     return true;
@@ -1355,7 +1446,7 @@ impl DabaoHwca {
                     crate::println!("ERR usage: hwca-set-ski <ski_hex_40|none>");
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 let ski = if args[0] == "none" {
                     None
                 } else {
@@ -1392,7 +1483,7 @@ impl DabaoHwca {
                     );
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 let slot = match parse_usize_dec(args[0].as_bytes()) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1463,7 +1554,7 @@ impl DabaoHwca {
                     crate::println!("ERR usage: hwca-revoke <slot>");
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 let slot = match parse_usize_dec(args[0].as_bytes()) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1722,10 +1813,10 @@ impl DabaoHwca {
                     return true;
                 }
                 if too_many || argc != 0 {
-                    crate::println!("ERR usage: hwca-tls-csr (requires PROD_LOCK armed)");
+                    crate::println!("ERR usage: hwca-tls-csr (unsealed provisioning or hwca-admin)");
                     return true;
                 }
-                let lock = self.read_prod_lock();
+                let lock = self.admin_lock_for(verified_admin);
                 if lock != ProdLock::Arm {
                     crate::println!("ERR {:?}", HwcaError::ProdLocked);
                     return true;

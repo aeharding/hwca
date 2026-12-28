@@ -126,8 +126,12 @@ required = [
     b"HWCA_VERSION hwca-dabao/0.4.0",
     b"BOOTWAIT",
     b"COLLATERAL_WRAP",
+    b"ADMIN_SEALED",
     b"hwca-init-import",
     b"hwca-set-policy",
+    b"hwca-seal",
+    b"hwca-admin-nonce",
+    b"hwca-admin",
     b"hwca-nonce",
     b"hwca-sign",
     b"hwca-sign-webauthn",
@@ -142,5 +146,43 @@ if missing:
 print(
     f"[ELF AUDIT OK] Zero forbidden debug commands; all hwca v0.4.0 markers verified "
     f"(collateral_wrap={collateral_wrap}, {len(blob)} B ELF)"
+)
+EOF
+
+# 3. Post-build symbol & alignment audit: verify 4-byte mtvec alignment and zero Fw0-forbidden
+#    PM_CFGD_REGION (`0x603D_C000`) SlotManager::read / SlotManager::get_acl calls from baremetal.
+python3 - "${ELF}" "${XOUS_CORE_DIR}/baremetal/src" <<'EOF'
+import pathlib, re, subprocess, sys
+
+nm_out = subprocess.check_output(["nm", "-n", sys.argv[1]], text=True)
+trap_addr = None
+for line in nm_out.splitlines():
+    parts = line.split()
+    if len(parts) >= 3 and parts[2] == "_start_trap_aligned":
+        trap_addr = int(parts[0], 16)
+        break
+
+if trap_addr is None or (trap_addr % 4) != 0:
+    raise SystemExit(f"FAIL: _start_trap_aligned missing or misaligned: {trap_addr!r}")
+
+bm_src = pathlib.Path(sys.argv[2])
+bad_calls = []
+for rs in bm_src.rglob("*.rs"):
+    txt = rs.read_text(encoding="utf-8")
+    for m in re.finditer(r"(\.read\s*\(|\.get_acl\s*\(|derive_usb_serial_number\s*\()", txt):
+        line_no = txt.count("\n", 0, m.start()) + 1
+        line = txt.splitlines()[line_no - 1]
+        if "slot_mgr" in line or "SlotManager" in line or "derive_usb_serial_number" in line:
+            bad_calls.append(f"{rs.relative_to(bm_src)}:{line_no}: {line.strip()}")
+
+if bad_calls:
+    raise SystemExit(
+        "FAIL: Fw0-forbidden PM_CFGD_REGION (0x603D_C000) calls in baremetal:\n  "
+        + "\n  ".join(bad_calls)
+    )
+
+print(
+    f"[SYMBOL AUDIT OK] _start_trap_aligned=0x{trap_addr:08x} (mod4=0); "
+    "zero baremetal PM_CFGD_REGION (0x603D_C000) calls"
 )
 EOF

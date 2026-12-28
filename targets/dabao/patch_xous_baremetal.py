@@ -200,8 +200,39 @@ def main() -> None:
             });""",
     )
 
-    # 5. bao1x.rs: critical-section-masked CsHeap, IRQARRAY13_IRQ, hardened SRAM-wiping panic.
+    # 5. bao1x.rs: critical-section-masked CsHeap, IRQARRAY13_IRQ, hardened SRAM-wiping panic,
+    #    and keep Dabao SE0 asserted LOW during early_init() until hotplug_usb() finishes UDC init.
     bao1x_rs = bm_dir / "src/platform/bao1x/bao1x.rs"
+    patch_once(
+        bao1x_rs,
+        "hwca: keep Dabao SE0 LOW until hotplug_usb",
+        """    #[cfg(feature = "board-dabao")]
+    {
+        // this actively drives the pin high, allowing USB to connect
+        bao1x_hal::board::setup_usb_pins(&iox);
+        // this puts the pin into a tri-state
+        bao1x_hal::board::setup_boot_pin(&iox);
+    }""",
+        """    #[cfg(feature = "board-dabao")]
+    {
+        // hwca: keep Dabao SE0 LOW until hotplug_usb() finishes UDC init (prevents xHCI from
+        // enumerating against a stopped UDC during DabaoHwca::new())
+        let (port, pin) = bao1x_hal::board::setup_usb_pins(&iox);
+        iox.set_gpio_pin(port, pin, IoxValue::Low);
+    }""",
+    )
+    patch_once(
+        bao1x_rs,
+        "hwca: fast_bio=false",
+        """            Some(utra::duart::HW_DUART_BASE),
+            delay_at_sysfreq,
+            true,
+        )""",
+        """            Some(utra::duart::HW_DUART_BASE),
+            delay_at_sysfreq,
+            false, // hwca: fast_bio=false (matches boot1, unused by hwca)
+        )""",
+    )
     patch_once(
         bao1x_rs,
         "struct CsHeap",
@@ -235,10 +266,18 @@ static ALLOCATOR: CsHeap = CsHeap(linked_list_allocator::LockedHeap::empty());""
     enable_irq(utra::irqarray5::IRQARRAY5_IRQ);""",
         """    irq_setup();
     enable_irq(utra::irqarray5::IRQARRAY5_IRQ);
-    // hwca: enable IRQARRAY13 hardware glitch/tamper/ECC sensor interrupt (mirrors boot1)
+    // hwca: enable IRQARRAY13 hardware glitch/tamper/ECC sensor interrupt (mirrors boot1).
+    // Reset sensors and clear any stale RRC access-error or clock/LDO-switch sensor flags
+    // latched during boot1 or init_clock_asic() before unmasking IRQARRAY13.
+    bao1x_hal::hardening::reset_sensors();
+    let mut rrc = CSR::new(utra::rrc::HW_RRC_BASE as *mut u32);
+    rrc.wo(utra::rrc::SFR_RRCFR, 0x1F);
+    let mut irq15 = CSR::new(utra::irqarray15::HW_IRQARRAY15_BASE as *mut u32);
+    irq15.wo(utra::irqarray15::EV_PENDING, 0xFFFF_FFFF);
     let mut irq13 = CSR::new(utra::irqarray13::HW_IRQARRAY13_BASE as *mut u32);
     irq13.wo(utra::irqarray13::EV_EDGE_TRIGGERED, 0xFFFF_FFFF);
     irq13.wo(utra::irqarray13::EV_POLARITY, 0xFFFF_FFFF);
+    irq13.wo(utra::irqarray13::EV_PENDING, 0xFFFF_FFFF);
     irq13.wo(utra::irqarray13::EV_ENABLE, 0xFFFF_FFFF);
     enable_irq(utra::irqarray13::IRQARRAY13_IRQ);""",
     )
@@ -279,7 +318,8 @@ static ALLOCATOR: CsHeap = CsHeap(linked_list_allocator::LockedHeap::empty());""
 }""",
     )
 
-    # 6. irq.rs: handle IRQARRAY13_IRQ via bao1x_hal::hardening::glitch_handler.
+    # 6. irq.rs: clear mideleg/medeleg from boot1, handle IRQARRAY13_IRQ via glitch_handler,
+    #    and panic/reset on unhandled synchronous exceptions instead of looping forever.
     irq_rs = bm_dir / "src/platform/bao1x/irq.rs"
     patch_once(
         irq_rs,
@@ -289,6 +329,187 @@ static ALLOCATOR: CsHeap = CsHeap(linked_list_allocator::LockedHeap::empty());""
     core::sync::atomic::AtomicU32::new(0);
 
 pub fn irq_setup() {""",
+    )
+    patch_once(
+        irq_rs,
+        "hwca: clear boot1 mideleg/medeleg",
+        """            // Set trap handler, which will be called
+            // on interrupts and cpu faults
+            "la   t0, _start_trap", // this first one forces the nop sled symbol to be generated
+            "la   t0, _start_trap_aligned", // this is the actual target
+            "csrw mtvec, t0",""",
+        """            // hwca: clear boot1 mideleg/medeleg so all M-mode traps stay in M-mode
+            "csrw mideleg, x0",
+            "csrw medeleg, x0",
+            // Set trap handler (guaranteed 4-byte aligned via global_asm .balign 4)
+            "la   t0, _start_trap_aligned",
+            "csrw mtvec, t0",""",
+    )
+    patch_once(
+        irq_rs,
+        "hwca: .balign 4 _start_trap_aligned",
+        """#[export_name = "_start_trap"]
+// #[repr(align(4))] // can't do this yet.
+#[inline(never)]
+pub unsafe extern "C" fn _start_trap() -> ! {
+    loop {
+        // install a NOP sled before _start_trap() until https://github.com/rust-lang/rust/issues/82232 is stable
+        core::arch::asm!("nop", "nop", "nop", "nop");
+        #[export_name = "_start_trap_aligned"]
+        pub unsafe extern "C" fn _start_trap_aligned() {
+            #[rustfmt::skip]
+            core::arch::asm!(
+                "csrw        mscratch, sp",
+                "li          sp, {scratch_page}", // scratch_page, grows up
+                "sw       x1, 0*4(sp)",
+                // Skip SP for now
+                "sw       x3, 2*4(sp)",
+                "sw       x4, 3*4(sp)",
+                "sw       x5, 4*4(sp)",
+                "sw       x6, 5*4(sp)",
+                "sw       x7, 6*4(sp)",
+                "sw       x8, 7*4(sp)",
+                "sw       x9, 8*4(sp)",
+                "sw       x10, 9*4(sp)",
+                "sw       x11, 10*4(sp)",
+                "sw       x12, 11*4(sp)",
+                "sw       x13, 12*4(sp)",
+                "sw       x14, 13*4(sp)",
+                "sw       x15, 14*4(sp)",
+                "sw       x16, 15*4(sp)",
+                "sw       x17, 16*4(sp)",
+                "sw       x18, 17*4(sp)",
+                "sw       x19, 18*4(sp)",
+                "sw       x20, 19*4(sp)",
+                "sw       x21, 20*4(sp)",
+                "sw       x22, 21*4(sp)",
+                "sw       x23, 22*4(sp)",
+                "sw       x24, 23*4(sp)",
+                "sw       x25, 24*4(sp)",
+                "sw       x26, 25*4(sp)",
+                "sw       x27, 26*4(sp)",
+                "sw       x28, 27*4(sp)",
+                "sw       x29, 28*4(sp)",
+                "sw       x30, 29*4(sp)",
+                "sw       x31, 30*4(sp)",
+
+                // Save MEPC
+                "csrr        t0, mepc",
+                "sw       t0, 31*4(sp)",
+
+                // Finally, save SP
+                "csrr        t0, mscratch",
+                "sw          t0, 1*4(sp)",
+                // Restore a default stack pointer
+                "li          sp, {scratch_page}", // scratch_page, grows down
+
+                // Note that registers $a0-$a7 still contain the arguments
+                "j           _start_trap_rust",
+
+                scratch_page = const SCRATCH_PAGE
+            );
+        }
+        _start_trap_aligned();
+        core::arch::asm!("nop", "nop", "nop", "nop");
+    }
+}""",
+        """// hwca: .balign 4 _start_trap_aligned (RISC-V mtvec requires 4-byte alignment; RV32C
+// functions can otherwise land on mod-4==2 addresses and corrupt mtvec MODE bits!)
+core::arch::global_asm!(
+    ".section .text._start_trap_aligned, \\"ax\\"",
+    ".balign 4",
+    ".global _start_trap_aligned",
+    "_start_trap_aligned:",
+    "csrw        mscratch, sp",
+    "li          sp, {scratch_page}",
+    "sw          x1, 0*4(sp)",
+    "sw          x3, 2*4(sp)",
+    "sw          x4, 3*4(sp)",
+    "sw          x5, 4*4(sp)",
+    "sw          x6, 5*4(sp)",
+    "sw          x7, 6*4(sp)",
+    "sw          x8, 7*4(sp)",
+    "sw          x9, 8*4(sp)",
+    "sw          x10, 9*4(sp)",
+    "sw          x11, 10*4(sp)",
+    "sw          x12, 11*4(sp)",
+    "sw          x13, 12*4(sp)",
+    "sw          x14, 13*4(sp)",
+    "sw          x15, 14*4(sp)",
+    "sw          x16, 15*4(sp)",
+    "sw          x17, 16*4(sp)",
+    "sw          x18, 17*4(sp)",
+    "sw          x19, 18*4(sp)",
+    "sw          x20, 19*4(sp)",
+    "sw          x21, 20*4(sp)",
+    "sw          x22, 21*4(sp)",
+    "sw          x23, 22*4(sp)",
+    "sw          x24, 23*4(sp)",
+    "sw          x25, 24*4(sp)",
+    "sw          x26, 25*4(sp)",
+    "sw          x27, 26*4(sp)",
+    "sw          x28, 27*4(sp)",
+    "sw          x29, 28*4(sp)",
+    "sw          x30, 29*4(sp)",
+    "sw          x31, 30*4(sp)",
+    "csrr        t0, mepc",
+    "sw          t0, 31*4(sp)",
+    "csrr        t0, mscratch",
+    "sw          t0, 1*4(sp)",
+    "li          sp, {scratch_page}",
+    "j           _start_trap_rust",
+    scratch_page = const SCRATCH_PAGE,
+);""",
+    )
+
+    # 6b. debug.rs: backport boot1 UART RX framing-noise fix (if got != 0) and silence
+    #     blocking 115200-baud DUART writes inside USB IRQ handlers unless verbose-debug is set.
+    debug_rs = bm_dir / "src/platform/bao1x/debug.rs"
+    patch_once(
+        debug_rs,
+        "hwca: boot1 UART framing-noise fix",
+        """        let mut c = 0u8;
+        udma_uart.read_async(&mut c);
+
+        let mut irqarray5 = CSR::new(utra::irqarray5::HW_IRQARRAY5_BASE as *mut u32);
+        // read & clear the pending bits
+        let pending = irqarray5.r(utra::irqarray5::EV_PENDING);
+        // crate::println!("pending {:x} {}", pending, unsafe { char::from_u32_unchecked(c as u32) });
+        irqarray5.wo(utra::irqarray5::EV_PENDING, pending);
+        if pending != 0 { Some(c) } else { None }""",
+        """        let mut c = 0u8;
+        let got = udma_uart.read_async(&mut c); // hwca: boot1 UART framing-noise fix
+
+        let mut irqarray5 = CSR::new(utra::irqarray5::HW_IRQARRAY5_BASE as *mut u32);
+        let pending = irqarray5.r(utra::irqarray5::EV_PENDING);
+        irqarray5.wo(utra::irqarray5::EV_PENDING, pending);
+        if got != 0 { Some(c) } else { None }""",
+    )
+    patch_once(
+        debug_rs,
+        "hwca: non-blocking USB IRQ DUART",
+        """    pub fn putc(&self, c: u8) {
+        let base = utra::duart::HW_DUART_BASE as *mut u32;
+        let mut uart = CSR::new(base);
+        if uart.rf(utra::duart::SFR_CR_SFR_CR) == 0 {
+            uart.wfo(utra::duart::SFR_CR_SFR_CR, 1);
+        }
+        while uart.r(utra::duart::SFR_SR) != 0 {}
+        uart.wo(utra::duart::SFR_TXD, c as u32);
+    }""",
+        """    pub fn putc(&self, _c: u8) {
+        // hwca: non-blocking USB IRQ DUART (no 115200-baud spin inside USB EP0 ISR)
+        #[cfg(feature = "verbose-debug")]
+        {
+            let base = utra::duart::HW_DUART_BASE as *mut u32;
+            let mut uart = CSR::new(base);
+            if uart.rf(utra::duart::SFR_CR_SFR_CR) == 0 {
+                uart.wfo(utra::duart::SFR_CR_SFR_CR, 1);
+            }
+            while uart.r(utra::duart::SFR_SR) != 0 {}
+            uart.wo(utra::duart::SFR_TXD, _c as u32);
+        }
+    }""",
     )
     patch_once(
         irq_rs,
@@ -303,9 +524,185 @@ pub fn irq_setup() {""",
                 ATTACKS_SINCE_BOOT.fetch_add(1, core::sync::atomic::Ordering::SeqCst),
             );""",
     )
+    patch_once(
+        irq_rs,
+        "hwca: fail-closed unhandled exceptions",
+        """        }
+    }
 
-    # 7. usb/handlers.rs: residual bounds check, 4096 B USB_RX cap, bounded flush_tx spin.
+    // re-enable interrupts
+    unsafe { mie::set_mext() };""",
+        """        }
+    } else if cause.is_exception() {
+        // hwca: fail-closed unhandled exceptions (triggers SRAM wipe + HW reset instead of infinite loop)
+        let epc = riscv::register::mepc::read();
+        panic!("Unhandled trap {:x} @ {:x}", cause.bits(), epc);
+    }
+
+    // re-enable interrupts
+    unsafe { mie::set_mext() };""",
+    )
+
+    # 7. usb/{glue,mod,handlers}.rs: match boot1 USB setup (UsbDefaultSpeed, tri-state PC13
+    #    release, IAD device class, DeviceQualifier, speed-aware config descriptor), guard EP3
+    #    OUT residual underflow, cap USB_RX at 4096 B, bound flush_tx spin, short-packet term.
+    usb_glue = bm_dir / "src/platform/bao1x/usb/glue.rs"
+    patch_once(
+        usb_glue,
+        "hwca: honor UsbDefaultSpeed",
+        """            usb.reset();
+            usb.init(None);""",
+        """            // hwca: honor UsbDefaultSpeed (matches boot1)
+            let one_way = bao1x_hal::acram::OneWayCounter::new();
+            let speed = match one_way.get_decoded::<bao1x_api::UsbDefaultSpeed>() {
+                Ok(bao1x_api::UsbDefaultSpeed::Full) => Some(bao1x_hal::usb::driver::PortSpeed::Fs),
+                _ => Some(bao1x_hal::usb::driver::PortSpeed::Hs),
+            };
+            usb.reset();
+            usb.init(speed);""",
+    )
+    patch_once(
+        usb_glue,
+        "hwca: boot1-parity SE0 release",
+        """    let (last_usb_state, portsc) = glue::setup();
+    crate::delay(500);
+    // release SE0
+    iox.set_gpio_pin_value(se0_port, se0_pin, bao1x_api::IoxValue::High);""",
+        """    let (last_usb_state, portsc) = glue::setup();
+    crate::delay(150);
+    // hwca: boot1-parity SE0 release (drive High then return Dabao PC13 to input+pullup)
+    iox.set_gpio_pin_value(se0_port, se0_pin, bao1x_api::IoxValue::High);
+    #[cfg(feature = "board-dabao")]
+    bao1x_hal::board::setup_boot_pin(iox);""",
+    )
+    usb_mod = bm_dir / "src/platform/bao1x/usb/mod.rs"
+    patch_once(
+        usb_mod,
+        "hwca: IAD device class",
+        """            b_device_class: 0x00, // Per-interface classification
+            b_device_sub_class: 0x00,
+            b_device_protocol: 0x00,""",
+        """            b_device_class: 0xEF, // hwca: IAD device class (matches IadDescriptor + boot1)
+            b_device_sub_class: 0x02,
+            b_device_protocol: 0x01,""",
+    )
     usb_handlers = bm_dir / "src/platform/bao1x/usb/handlers.rs"
+    patch_once(
+        usb_handlers,
+        "hwca: DeviceQualifier and speed-aware config",
+        """        USB_DT_DEVICE_QUALIFIER => {
+            this.ep_halt(0, USB_RECV);
+        }
+        USB_DT_CONFIG => {
+            let wrote = write_config_hs(ep0_buf);
+            let buffsize = wrote.min(length);
+            this.ep0_send(this.ep0_buf.load(Ordering::SeqCst) as usize, buffsize, 0);
+        }
+        USB_DT_OTHER_SPEED_CONFIG => {
+            let wrote = write_config_fs(ep0_buf);
+            let buffsize = wrote.min(length);
+            this.ep0_send(this.ep0_buf.load(Ordering::SeqCst) as usize, buffsize, 0);
+        }""",
+        """        USB_DT_DEVICE_QUALIFIER => {
+            // hwca: DeviceQualifier and speed-aware config (matches boot1 + USB 2.0 IAD ECN)
+            const QUAL: [u8; 10] = [10, USB_DT_DEVICE_QUALIFIER, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 1, 0];
+            let len = length.min(QUAL.len());
+            ep0_buf[..len].copy_from_slice(&QUAL[..len]);
+            this.ep0_send(this.ep0_buf.load(Ordering::SeqCst) as usize, len, 0);
+        }
+        USB_DT_CONFIG => {
+            let wrote = if matches!(this.get_speed(), PortSpeed::Fs) {
+                write_config_fs(ep0_buf)
+            } else {
+                write_config_hs(ep0_buf)
+            };
+            let buffsize = wrote.min(length);
+            this.ep0_send(this.ep0_buf.load(Ordering::SeqCst) as usize, buffsize, 0);
+        }
+        USB_DT_OTHER_SPEED_CONFIG => {
+            let wrote = if matches!(this.get_speed(), PortSpeed::Fs) {
+                write_config_hs(ep0_buf)
+            } else {
+                write_config_fs(ep0_buf)
+            };
+            let buffsize = wrote.min(length);
+            this.ep0_send(this.ep0_buf.load(Ordering::SeqCst) as usize, buffsize, 0);
+        }""",
+    )
+    patch_once(
+        usb_handlers,
+        "hwca: Fw0-safe USB serial without PM_CFGD_REGION read",
+        """        USB_DT_STRING => {
+            let id = (value & 0xFF) as u8;
+            let len = if id == 0 {
+                ep0_buf[..4].copy_from_slice(&[4, USB_DT_STRING, 9, 4]);
+                4
+            } else {
+                let owc = bao1x_hal::acram::OneWayCounter::new();
+                let slot_mgr = bao1x_hal::acram::SlotManager::new();
+                let sn = bao1x_hal::usb::derive_usb_serial_number(&owc, &slot_mgr);
+                let s = match id {
+                    1 => MANUFACTURER,
+                    2 => PRODUCT,
+                    _ => &sn,
+                };
+                let slen = 2 + s.len() * 2;
+                ep0_buf[0] = slen as u8;
+                ep0_buf[1] = USB_DT_STRING;
+                for (dst, &src) in ep0_buf[2..].chunks_exact_mut(2).zip(s.as_bytes()) {
+                    dst.copy_from_slice(&(src as u16).to_le_bytes());
+                }
+                slen
+            };
+            let buffsize = length.min(len);
+            this.ep0_send(this.ep0_buf.load(Ordering::SeqCst) as usize, buffsize, 0);
+        }""",
+        """        USB_DT_STRING => {
+            // hwca: Fw0-safe USB serial without PM_CFGD_REGION read (`rrc.sv:815` denies
+            // `0x603D_C000` to `Fw0` and latches `rrcfr[3]` -> `rrcnmi` -> `IRQARRAY13`).
+            let id = (value & 0xFF) as u8;
+            let len = if id == 0 {
+                ep0_buf[..4].copy_from_slice(&[4, USB_DT_STRING, 9, 4]);
+                4
+            } else {
+                let mut sn_buf = [0u8; 9];
+                let s: &str = match id {
+                    1 => MANUFACTURER,
+                    2 => PRODUCT,
+                    _ => {
+                        let owc = bao1x_hal::acram::OneWayCounter::new();
+                        match owc.get_decoded::<bao1x_api::ExternalIdentifiers>() {
+                            Ok(bao1x_api::ExternalIdentifiers::Anonymous) => "Anonymous",
+                            _ => {
+                                let slot_mgr = bao1x_hal::acram::SlotManager::new();
+                                let uuid = unsafe { slot_mgr.read_unchecked(&bao1x_api::UUID) };
+                                const CHARSET: &[u8; 32] = b"0123456789ABCDFGHJKLMNPQRSTVWXYZ";
+                                let mut n = 0usize;
+                                for (i, &src) in uuid.iter().enumerate().take(6) {
+                                    let mut idx = (src & 0x1F) as usize;
+                                    if i == 0 && idx <= 10 {
+                                        idx += 11;
+                                    }
+                                    sn_buf[n] = CHARSET[idx];
+                                    n += 1;
+                                }
+                                core::str::from_utf8(&sn_buf[..n]).unwrap_or("HWCA00")
+                            }
+                        }
+                    }
+                };
+                let slen = 2 + s.len() * 2;
+                ep0_buf[0] = slen as u8;
+                ep0_buf[1] = USB_DT_STRING;
+                for (dst, &src) in ep0_buf[2..].chunks_exact_mut(2).zip(s.as_bytes()) {
+                    dst.copy_from_slice(&(src as u16).to_le_bytes());
+                }
+                slen
+            };
+            let buffsize = length.min(len);
+            this.ep0_send(this.ep0_buf.load(Ordering::SeqCst) as usize, buffsize, 0);
+        }""",
+    )
     patch_once(
         usb_handlers,
         "hwca: guard residual and cap USB_RX",

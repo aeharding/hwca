@@ -36,6 +36,7 @@ import urllib.request
 from pathlib import Path
 
 CHALLENGE_DOMAIN_V2 = b"hwca-v2:ssh-user:es384"
+ADMIN_DOMAIN_V2 = b"hwca-v2:admin:es384"
 
 # NIST P-384 group order n (FIPS 186-5).
 P384_ORDER = int(
@@ -286,6 +287,56 @@ def compute_ssh_challenge_hash_v2(
     return h.digest()
 
 
+def compute_admin_challenge_hash_v2(
+    rp_id: str,
+    nonce: bytes,
+    action: str,
+) -> bytes:
+    if len(nonce) != 32:
+        raise ValueError("nonce must be 32 bytes")
+    action_b = validate_printable_ascii(action, "admin-action", max_len=1024).encode("ascii")
+    rp_id_hash = hashlib.sha256(rp_id.encode("ascii")).digest()
+    h = hashlib.sha256()
+    h.update(ADMIN_DOMAIN_V2)
+    h.update(rp_id_hash)
+    h.update(nonce)
+    h.update(struct.pack(">H", len(action_b)))
+    h.update(action_b)
+    return h.digest()
+
+
+def hwca_admin_cmd(
+    sock: socket.socket,
+    inner_cmd: str,
+    wait_prefix: str | tuple[str, ...],
+    args: argparse.Namespace,
+    max_time: float = 12.0,
+) -> list[str]:
+    """Run an admin command directly (unsealed provisioning) or wrapped in `hwca-admin` (YubiKey ES384)."""
+    if getattr(args, "admin_slot", None) is None:
+        return hwca_cmd(sock, inner_cmd, wait_prefix=wait_prefix, max_time=max_time)
+    if not args.admin_cred_id_file or not args.admin_rp_id:
+        sys.exit("--admin-slot requires --admin-cred-id-file and --admin-rp-id")
+    admin_rp_id = validate_dns_name(args.admin_rp_id, "admin-rp-id", max_len=64)
+    cred_id_b64 = Path(args.admin_cred_id_file).read_text().strip()
+    r_nonce = hwca_cmd(sock, "hwca-admin-nonce", wait_prefix="OK NONCE")
+    n_line = next((ln for ln in r_nonce if ln.startswith("OK NONCE ")), None)
+    if not n_line:
+        sys.exit(f"Admin nonce request failed: {r_nonce}")
+    parts = n_line.split()
+    if len(parts) != 4:
+        sys.exit(f"Malformed admin nonce response: {n_line!r}")
+    nonce_id = int(parts[2])
+    nonce = validate_hex(parts[3], 32, "nonce")
+    ch_hash = compute_admin_challenge_hash_v2(admin_rp_id, nonce, inner_cmd)
+    dev = pick_fido(args.device)
+    used_slot, ad, sig_rs = run_fido2_assert_with_fallback(
+        dev, admin_rp_id, ch_hash, [(args.admin_slot, cred_id_b64)]
+    )
+    wrapped = f"hwca-admin {nonce_id} {used_slot} {ad.hex()} {sig_rs.hex()} {inner_cmd}"
+    return hwca_cmd(sock, wrapped, wait_prefix=wait_prefix, max_time=max_time)
+
+
 def to_pem(label: str, der: bytes) -> str:
     b64 = base64.b64encode(der).decode("ascii")
     body = "\n".join(b64[i : i + 64] for i in range(0, len(b64), 64))
@@ -488,9 +539,15 @@ def main() -> None:
     ap.add_argument("--url", help="HTTPS hwca-gateway URL (e.g. https://ca.home.arpa) for info/sign-ssh")
     ap.add_argument("--ca-cert", help="Custom Root CA PEM path for --url TLS verification")
     ap.add_argument("--device", help="Explicit FIDO2 HID device (e.g. /dev/hidraw3)")
+    ap.add_argument("--admin-slot", type=int, help="Enrolled CTAP2 YubiKey slot to authorize sealed admin commands")
+    ap.add_argument("--admin-cred-id-file", help="Credential ID file for --admin-slot")
+    ap.add_argument("--admin-rp-id", default="ca.home.arpa", help="RP ID for --admin-slot (default: ca.home.arpa)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("info")
+    sub.add_parser("seal", help="Permanently seal admin mode to enrolled DirectCtap2 YubiKeys (zero jumper)")
+    p_wipe = sub.add_parser("wipe", help="Factory wipe Cold A/B + Hot Ring RRAM")
+    p_wipe.add_argument("--force", action="store_true", help="Use FORCE (required when collateral is unavailable)")
 
     p_init = sub.add_parser("init")
     p_init.add_argument("--rp-id", default="ca.home.arpa")
@@ -663,6 +720,19 @@ def main() -> None:
             if not any(ln.startswith("OK INITIALIZED") for ln in filtered):
                 sys.exit(1)
 
+        elif args.cmd == "seal":
+            res = hwca_admin_cmd(sock, "hwca-seal", "OK SEALED", args)
+            print("\n".join(res))
+            if not any(ln.startswith("OK SEALED") for ln in res):
+                sys.exit(1)
+
+        elif args.cmd == "wipe":
+            tok = "FORCE" if args.force else "CONFIRM"
+            res = hwca_admin_cmd(sock, f"hwca-wipe {tok}", "OK WIPED", args)
+            print("\n".join(res))
+            if not any(ln.startswith("OK WIPED") for ln in res):
+                sys.exit(1)
+
         elif args.cmd == "set-policy":
             v4 = validate_cidr_or_none(args.ipv4_cidr, 4, "ipv4-cidr")
             v6 = validate_cidr_or_none(args.ipv6_cidr, 6, "ipv6-cidr")
@@ -672,10 +742,11 @@ def main() -> None:
                 else str(ipaddress.ip_network(args.agent_source_cidr, strict=True))
             )
             origin = validate_webauthn_origin_or_none(args.webauthn_origin)
-            res = hwca_cmd(
+            res = hwca_admin_cmd(
                 sock,
                 f"hwca-set-policy {v4} {v6} {agent_src} {origin}",
-                wait_prefix="OK POLICY_UPDATED",
+                "OK POLICY_UPDATED",
+                args,
             )
             print("\n".join(res))
             if not any(ln.startswith("OK POLICY_UPDATED") for ln in res):
@@ -709,10 +780,11 @@ def main() -> None:
                     sys.exit("Unexpected short authenticatorData from fido2-cred")
                 init_sc = struct.unpack_from(">I", mc_auth, 33)[0]
                 allow_zero = "1" if args.allow_zero_sign_count else "0"
-                res = hwca_cmd(
+                res = hwca_admin_cmd(
                     sock,
                     f"hwca-enroll {args.slot} {yk_pub.hex()} {init_sc} {allow_zero} {args.scope}",
-                    wait_prefix="OK ENROLLED",
+                    "OK ENROLLED",
+                    args,
                 )
                 print("\n".join(res))
                 if not any(ln.startswith("OK ENROLLED") for ln in res):
@@ -721,7 +793,7 @@ def main() -> None:
                 print(f"Saved credential ID (0600) to {args.cred_out}")
 
         elif args.cmd == "revoke-yubikey":
-            res = hwca_cmd(sock, f"hwca-revoke {args.slot}", wait_prefix="OK REVOKED")
+            res = hwca_admin_cmd(sock, f"hwca-revoke {args.slot}", "OK REVOKED", args)
             print("\n".join(res))
             if not any(ln.startswith("OK REVOKED") for ln in res):
                 sys.exit(1)
@@ -779,17 +851,17 @@ def main() -> None:
                 print(subprocess.check_output(["ssh-keygen", "-L", "-f", args.out], text=True))
 
         elif args.cmd == "tls-csr":
-            res = hwca_cmd(sock, "hwca-tls-csr", wait_prefix="OK TLS_CSR_B64")
+            res = hwca_admin_cmd(sock, "hwca-tls-csr", "OK TLS_CSR_B64", args)
             csr_line = next((ln for ln in res if ln.startswith("OK TLS_CSR_B64 ")), None)
             if not csr_line:
-                sys.exit(f"CSR failed (ensure PROD_LOCK is armed): {res}")
+                sys.exit(f"CSR failed: {res}")
             der = base64.b64decode(csr_line.split(" ", 2)[2], validate=True)
             Path(args.out).write_text(to_pem("CERTIFICATE REQUEST", der))
             print(f"Wrote PKCS#10 CSR to {args.out}")
 
         elif args.cmd == "set-ski":
             ski_arg = "none" if args.ski == "none" else validate_hex(args.ski, 20, "ski").hex()
-            res = hwca_cmd(sock, f"hwca-set-ski {ski_arg}", wait_prefix="OK SKI_UPDATED")
+            res = hwca_admin_cmd(sock, f"hwca-set-ski {ski_arg}", "OK SKI_UPDATED", args)
             print("\n".join(res))
             if not any(ln.startswith("OK SKI_UPDATED") for ln in res):
                 sys.exit(1)
@@ -824,10 +896,10 @@ def main() -> None:
             print(f"Wrote X.509 v3 TLS leaf certificate to {args.out}")
 
         elif args.cmd == "reset":
-            res = hwca_cmd(sock, "hwca-reset", wait_prefix="OK RESETTING", max_time=3.0)
+            res = hwca_admin_cmd(sock, "hwca-reset", "OK RESETTING", args, max_time=3.0)
             print("\n".join(res))
             if not any(ln.startswith("OK RESETTING") for ln in res):
-                sys.exit("Reset refused (requires PROD_LOCK armed)")
+                sys.exit("Reset refused (pass --admin-slot when sealed)")
 
 
 if __name__ == "__main__":

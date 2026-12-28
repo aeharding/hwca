@@ -111,6 +111,12 @@ pub const DEFAULT_TLS_ISSUER_CN: &[u8] = b"hwca Intermediate CA";
 /// Domain separation prefix for Protocol v2 SSH FIDO2 challenge binding.
 pub const CHALLENGE_DOMAIN_V2: &[u8] = b"hwca-v2:ssh-user:es384";
 
+/// Domain separation prefix for Protocol v2 YubiKey-authenticated admin command binding.
+pub const ADMIN_DOMAIN_V2: &[u8] = b"hwca-v2:admin:es384";
+
+/// Maximum admin action string length bound into a Protocol v2 admin challenge.
+pub const MAX_ADMIN_ACTION_LEN: usize = 1024;
+
 /// Constant-time byte-slice equality.
 #[inline]
 pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -684,6 +690,18 @@ pub fn compute_ssh_challenge_hash<C: CryptoBackend>(
     ])
 }
 
+/// Deterministically compute the Protocol v2 YubiKey-authenticated admin challenge hash (32 B).
+/// Strictly domain-separated from `CHALLENGE_DOMAIN_V2` so SSH and admin assertions can never cross-replay.
+pub fn compute_admin_challenge_hash<C: CryptoBackend>(
+    crypto: &C,
+    rp_id_hash: &[u8; 32],
+    nonce: &[u8; 32],
+    action: &[u8],
+) -> [u8; 32] {
+    let alen_be = (action.len() as u16).to_be_bytes();
+    crypto.sha256(&[ADMIN_DOMAIN_V2, rp_id_hash, nonce, &alen_be, action])
+}
+
 /// Validate printable ASCII config string (no control chars, non-empty, `<= 64` bytes).
 pub fn is_valid_config_ascii(s: &[u8]) -> bool {
     if s.is_empty() || s.len() > MAX_CONFIG_STR_LEN {
@@ -1125,6 +1143,7 @@ pub fn check_tls_leaf_sans_policy(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusSnapshot {
     pub initialized: bool,
+    pub sealed: bool,
     pub cold_bank: Option<SlotBank>,
     pub cold_generation: u64,
     pub hot_generation: u64,
@@ -1260,6 +1279,13 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
         self.active.is_some()
     }
 
+    pub fn is_sealed(&self) -> bool {
+        self.active
+            .as_ref()
+            .map(|a| a.cold_cfg.sealed)
+            .unwrap_or(false)
+    }
+
     pub fn rp_id(&self) -> Result<&[u8], HwcaError> {
         Ok(self
             .active
@@ -1378,6 +1404,7 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
                 }
                 StatusSnapshot {
                     initialized: true,
+                    sealed: a.cold_cfg.sealed,
                     cold_bank: Some(a.cold_bank),
                     cold_generation: a.cold_cfg.generation,
                     hot_generation: a.hot.generation,
@@ -1391,6 +1418,7 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
             }
             None => StatusSnapshot {
                 initialized: false,
+                sealed: false,
                 cold_bank: None,
                 cold_generation: 0,
                 hot_generation: 0,
@@ -1532,6 +1560,7 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
             webauthn_origin: [0u8; MAX_CONFIG_STR_LEN],
             webauthn_origin_len: 0,
             pinned_keys: [PinnedKeySlot::empty(); MAX_PINNED_KEYS],
+            sealed: false,
         };
         let hot = HotCounters::initial_with_serial(initial_ssh_serial);
 
@@ -1745,6 +1774,23 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
         }
 
         let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        if a.cold_cfg.sealed && scope != KeyScope::DirectCtap2 {
+            // Never allow overwriting the last remaining DirectCtap2 admin key while sealed!
+            let mut other_ctap2 = 0usize;
+            let mut i = 0usize;
+            while i < MAX_PINNED_KEYS {
+                if i != slot
+                    && a.cold_cfg.pinned_keys[i].active
+                    && a.cold_cfg.pinned_keys[i].scope == KeyScope::DirectCtap2
+                {
+                    other_ctap2 += 1;
+                }
+                i += 1;
+            }
+            if other_ctap2 == 0 {
+                return Err(HwcaError::InvalidConfig);
+            }
+        }
         let mut next_cfg = a.cold_cfg.clone();
         next_cfg.generation = next_cfg
             .generation
@@ -1789,6 +1835,23 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
             return Err(HwcaError::InvalidSlot);
         }
         let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        if a.cold_cfg.sealed {
+            // Prevent self-lockout: never revoke the last remaining DirectCtap2 admin key while sealed!
+            let mut remaining_ctap2 = 0usize;
+            let mut i = 0usize;
+            while i < MAX_PINNED_KEYS {
+                if i != slot
+                    && a.cold_cfg.pinned_keys[i].active
+                    && a.cold_cfg.pinned_keys[i].scope == KeyScope::DirectCtap2
+                {
+                    remaining_ctap2 += 1;
+                }
+                i += 1;
+            }
+            if remaining_ctap2 == 0 {
+                return Err(HwcaError::InvalidConfig);
+            }
+        }
         let mut next_cfg = a.cold_cfg.clone();
         next_cfg.generation = next_cfg
             .generation
@@ -1806,6 +1869,166 @@ impl<C: CryptoBackend, S: StorageBackend> HwcaCore<C, S> {
         a.cold_bank = new_bank;
         a.cold_cfg = next_cfg;
         Ok(())
+    }
+
+    /// Permanently seal admin mode to enrolled `DirectCtap2` YubiKeys (`hwca-admin` ES384
+    /// assertions). Refuses to seal unless at least one `DirectCtap2` YubiKey is active.
+    pub fn seal_admin(&mut self, lock: ProdLock) -> Result<usize, HwcaError> {
+        if lock != ProdLock::Arm {
+            return Err(HwcaError::ProdLocked);
+        }
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        let mut ctap2_count = 0usize;
+        let mut i = 0usize;
+        while i < MAX_PINNED_KEYS {
+            if a.cold_cfg.pinned_keys[i].active
+                && a.cold_cfg.pinned_keys[i].scope == KeyScope::DirectCtap2
+            {
+                ctap2_count += 1;
+            }
+            i += 1;
+        }
+        if ctap2_count == 0 {
+            return Err(HwcaError::KeySlotEmpty);
+        }
+        if a.cold_cfg.sealed {
+            return Ok(ctap2_count);
+        }
+        let mut next_cfg = a.cold_cfg.clone();
+        next_cfg.generation = next_cfg
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        next_cfg.sealed = true;
+        let new_bank = commit_cold_ab(
+            &self.crypto,
+            &mut self.storage,
+            Some(a.cold_bank),
+            &a.secrets,
+            &next_cfg,
+        )?;
+        a.cold_bank = new_bank;
+        a.cold_cfg = next_cfg;
+        self.clear_all_pending();
+        Ok(ctap2_count)
+    }
+
+    /// Verify a Protocol v2 YubiKey `DirectCtap2` `ES384` assertion over a specific admin action
+    /// string, consume the single-use TRNG nonce, and commit the bumped `sign_count` to the Hot
+    /// Ring BEFORE returning `Ok(ProdLock::Arm)`.
+    pub fn verify_admin_assertion(
+        &mut self,
+        nonce_id: u32,
+        slot_idx: usize,
+        auth_data: &[u8],
+        sig_rs: &[u8; P384_SIG_LEN],
+        action: &[u8],
+        uptime_secs: u64,
+    ) -> Result<ProdLock, HwcaError> {
+        let mut found: Option<([u8; 32], u64)> = None;
+        let mut idx = 0usize;
+        while idx < MAX_PENDING_NONCES {
+            if self.pending[idx].active && self.pending[idx].id == nonce_id {
+                let n = self.pending[idx].nonce;
+                let t = self.pending[idx].issued_uptime;
+                self.pending[idx].clear_in_place();
+                found = Some((n, t));
+                break;
+            }
+            idx += 1;
+        }
+        let Some((mut nonce, issued_uptime)) = found else {
+            return Err(HwcaError::NoPendingChallenge);
+        };
+
+        let res = self.verify_admin_assertion_with_nonce(
+            &nonce,
+            issued_uptime,
+            slot_idx,
+            auth_data,
+            sig_rs,
+            action,
+            uptime_secs,
+        );
+        zeroize_bytes(&mut nonce);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_admin_assertion_with_nonce(
+        &mut self,
+        nonce: &[u8; 32],
+        issued_uptime: u64,
+        slot_idx: usize,
+        auth_data: &[u8],
+        sig_rs: &[u8; P384_SIG_LEN],
+        action: &[u8],
+        uptime_secs: u64,
+    ) -> Result<ProdLock, HwcaError> {
+        if action.is_empty() || action.len() > MAX_ADMIN_ACTION_LEN {
+            return Err(HwcaError::BadWireCommand);
+        }
+        if uptime_secs < issued_uptime || (uptime_secs - issued_uptime) > NONCE_TTL_SECS {
+            return Err(HwcaError::ChallengeExpired);
+        }
+        let a = self.active.as_mut().ok_or(HwcaError::NotInitialized)?;
+        if slot_idx >= MAX_PINNED_KEYS {
+            return Err(HwcaError::InvalidSlot);
+        }
+        let slot = a.cold_cfg.pinned_keys[slot_idx];
+        if !slot.active {
+            return Err(HwcaError::KeySlotEmpty);
+        }
+        if slot.scope != KeyScope::DirectCtap2 {
+            return Err(HwcaError::KeyScopeMismatch);
+        }
+
+        if auth_data.len() != 37 {
+            return Err(HwcaError::AuthDataInvalid);
+        }
+        if !ct_eq_bytes(&auth_data[..32], &a.rp_id_hash) {
+            return Err(HwcaError::RpIdMismatch);
+        }
+        let flags = auth_data[32];
+        if (flags & (0x40 | 0x80 | 0x10 | 0x22)) != 0 {
+            return Err(HwcaError::AuthDataInvalid);
+        }
+        if (flags & 0x01) == 0 {
+            return Err(HwcaError::UserPresenceMissing);
+        }
+        if (flags & 0x04) == 0 {
+            return Err(HwcaError::UserVerificationMissing);
+        }
+
+        let sign_count =
+            u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+        let last_sc = a.hot.sign_counts[slot_idx];
+        if sign_count == 0 {
+            if !(slot.allow_zero_sign_count && last_sc == 0) {
+                return Err(HwcaError::SignCountRollback);
+            }
+        } else if sign_count <= last_sc {
+            return Err(HwcaError::SignCountRollback);
+        }
+
+        let ch_hash = compute_admin_challenge_hash(&self.crypto, &a.rp_id_hash, nonce, action);
+        if !self
+            .crypto
+            .verify_p384_es384(&slot.pubkey_sec1, &[auth_data, &ch_hash], sig_rs)
+        {
+            return Err(HwcaError::InvalidFido2Signature);
+        }
+
+        let mut next_hot = a.hot;
+        next_hot.sign_counts[slot_idx] = sign_count;
+        next_hot.generation = next_hot
+            .generation
+            .checked_add(1)
+            .ok_or(HwcaError::SerialOverflow)?;
+        let new_hot_idx = commit_hot_ring(&self.crypto, &mut self.storage, a.hot_idx, &next_hot)?;
+        a.hot_idx = Some(new_hot_idx);
+        a.hot = next_hot;
+        Ok(ProdLock::Arm)
     }
 
     /// Factory wipe of ALL cold banks, hot ring slots, pending nonces, and RAM state.
@@ -2947,5 +3170,114 @@ mod tests {
     fn slot_sizes_are_32byte_aligned() {
         assert_eq!(COLD_SLOT_SIZE % 32, 0);
         assert_eq!(HOT_SLOT_SIZE % 32, 0);
+    }
+
+    #[test]
+    fn sealed_yubikey_admin_gate_and_last_key_lockout_guard() {
+        let mut core = HwcaCore::load(RealCrypto, MemoryStorage::new()).unwrap();
+        let mut ssh_sk = [0x41u8; 48];
+        let mut tls_sk = [0x42u8; 48];
+        core.init_provision(
+            ProdLock::Arm,
+            &mut ssh_sk,
+            &mut tls_sk,
+            DEFAULT_RP_ID,
+            DEFAULT_TLS_SUFFIX,
+            DEFAULT_TLS_ISSUER_CN,
+        )
+        .unwrap();
+
+        // Cannot seal with zero DirectCtap2 keys enrolled.
+        assert_eq!(core.seal_admin(ProdLock::Arm), Err(HwcaError::KeySlotEmpty));
+
+        // Enroll slot 0 (DirectCtap2) and slot 2 (WebAuthnAgent).
+        let yk0 = P384Sk::from_bytes((&[0x11u8; 48]).into()).unwrap();
+        let mut yk0_pub = [0u8; P384_PUBKEY_LEN];
+        yk0_pub.copy_from_slice(yk0.verifying_key().to_encoded_point(false).as_bytes());
+        core.enroll_yubikey_scoped(ProdLock::Arm, 0, yk0_pub, 5, false, KeyScope::DirectCtap2)
+            .unwrap();
+
+        let yk2 = P384Sk::from_bytes((&[0x22u8; 48]).into()).unwrap();
+        let mut yk2_pub = [0u8; P384_PUBKEY_LEN];
+        yk2_pub.copy_from_slice(yk2.verifying_key().to_encoded_point(false).as_bytes());
+        core.enroll_yubikey_scoped(ProdLock::Arm, 2, yk2_pub, 1, false, KeyScope::WebAuthnAgent)
+            .unwrap();
+
+        // Seal succeeds and persists across reboot!
+        assert_eq!(core.seal_admin(ProdLock::Arm), Ok(1));
+        assert!(core.is_sealed());
+        let storage_after = core.storage().clone();
+        let mut core = HwcaCore::load(RealCrypto, storage_after).unwrap();
+        assert!(core.is_sealed());
+
+        // Cannot revoke or overwrite the last remaining DirectCtap2 key while sealed!
+        assert_eq!(core.revoke_yubikey(ProdLock::Arm, 0), Err(HwcaError::InvalidConfig));
+        assert_eq!(
+            core.enroll_yubikey_scoped(ProdLock::Arm, 0, yk2_pub, 1, false, KeyScope::WebAuthnAgent),
+            Err(HwcaError::InvalidConfig)
+        );
+
+        // Build a valid YubiKey ES384 admin assertion for enrolling backup slot 1.
+        let action = b"hwca-enroll 1 backup";
+        let (nid, nonce) = core.issue_ssh_nonce([0x99u8; 32], 100).unwrap();
+        let rp_hash = core.rp_id_hash().unwrap();
+        let ch = compute_admin_challenge_hash(&RealCrypto, &rp_hash, &nonce, action);
+        let mut ad = [0u8; 37];
+        ad[..32].copy_from_slice(&rp_hash);
+        ad[32] = 0x05; // UP | UV
+        ad[33..37].copy_from_slice(&6u32.to_be_bytes());
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&ad);
+        msg.extend_from_slice(&ch);
+        let sig: P384Sig = yk0.sign(&msg);
+        let mut sig_rs = [0u8; P384_SIG_LEN];
+        sig_rs.copy_from_slice(&sig.to_bytes());
+
+        // Wrong action string MUST fail signature verification (and consumes single-use nonce).
+        assert_eq!(
+            core.verify_admin_assertion(nid, 0, &ad, &sig_rs, b"hwca-wipe CONFIRM", 105),
+            Err(HwcaError::InvalidFido2Signature)
+        );
+        // Replaying the same nonce MUST fail with NoPendingChallenge.
+        assert_eq!(
+            core.verify_admin_assertion(nid, 0, &ad, &sig_rs, action, 105),
+            Err(HwcaError::NoPendingChallenge)
+        );
+
+        // WebAuthnAgent key (slot 2) MUST be rejected for admin even with a fresh nonce!
+        let (nid2, _n2) = core.issue_ssh_nonce([0x88u8; 32], 110).unwrap();
+        assert_eq!(
+            core.verify_admin_assertion(nid2, 2, &ad, &sig_rs, action, 111),
+            Err(HwcaError::KeyScopeMismatch)
+        );
+
+        // Valid DirectCtap2 assertion succeeds and commits sign_count = 6 to Hot Ring!
+        let (nid3, nonce3) = core.issue_ssh_nonce([0x77u8; 32], 120).unwrap();
+        let ch3 = compute_admin_challenge_hash(&RealCrypto, &rp_hash, &nonce3, action);
+        let mut msg3 = Vec::new();
+        msg3.extend_from_slice(&ad);
+        msg3.extend_from_slice(&ch3);
+        let sig3: P384Sig = yk0.sign(&msg3);
+        let mut sig3_rs = [0u8; P384_SIG_LEN];
+        sig3_rs.copy_from_slice(&sig3.to_bytes());
+        assert_eq!(
+            core.verify_admin_assertion(nid3, 0, &ad, &sig3_rs, action, 125),
+            Ok(ProdLock::Arm)
+        );
+        assert_eq!(core.sign_counts().unwrap()[0], 6);
+
+        // Sign-count rollback (reusing sc=6) MUST be rejected!
+        let (nid4, nonce4) = core.issue_ssh_nonce([0x66u8; 32], 130).unwrap();
+        let ch4 = compute_admin_challenge_hash(&RealCrypto, &rp_hash, &nonce4, action);
+        let mut msg4 = Vec::new();
+        msg4.extend_from_slice(&ad);
+        msg4.extend_from_slice(&ch4);
+        let sig4: P384Sig = yk0.sign(&msg4);
+        let mut sig4_rs = [0u8; P384_SIG_LEN];
+        sig4_rs.copy_from_slice(&sig4.to_bytes());
+        assert_eq!(
+            core.verify_admin_assertion(nid4, 0, &ad, &sig4_rs, action, 131),
+            Err(HwcaError::SignCountRollback)
+        );
     }
 }
