@@ -42,6 +42,7 @@ Standard HSMs (YubiHSM2, PKCS#11 tokens, TPM 2.0) prevent private-key **extracti
 | :--- | :--- |
 | `crates/hwca-core/` | Hardware-agnostic `#![no_std]` / `#![forbid(unsafe_code)]` CA engine, `HWCAW001` authenticated Cold envelope (`envelope.rs`), split Cold A/B + Hot Ring storage, OpenSSH cert encoder, DER X.509 v3 leaf & PKCS#10 CSR encoder, and **30 AWS Kani proofs** |
 | `targets/dabao/` | Hardened Baochip Dabao (`Baochip-1x`) firmware glue (`hsm.rs`), stripped `hwca-*`-only REPL (`repl.rs`), `xous-core` baremetal & custom-`boot1` overlays (`patch_xous_baremetal.py`, `patch_xous_boot1.py`), and builders (`build-dabao.sh`, `build-boot1.sh`, `build-boot-updater.sh`) |
+| `targets/dabao/case/` | Parametric, support-free snap-fit 3D-printable Baochip Dabao `v3c` enclosure (`build_case.py`, print-ready STLs, STEP) |
 | `scripts/fido_sign_bao1x.py` | Zero-PIN-on-disk FIDO2 YubiKey Ed25519 firmware signer & offline `boot0`/`boot1` verifier (`enroll`, `sign-boot1`, `sign-app`, `verify-boot1`, `verify-app`) |
 | `scripts/flash_uf2.py` | Pre-flight-validated synchronous ACK-checked UF2 serial flasher over `boot1` |
 | `scripts/yubikey_hwca.py` | Protocol v2 zero-trust host CLI (`info`, `init`, `init-import`, `set-policy`, `enroll-yubikey`, `revoke-yubikey`, `seal`, `wipe`, `sign-ssh`, `tls-csr`, `set-ski`, `tls-leaf`, `reset`; supports `--url` HTTPS gateway, fallback YubiKey slot, and `--admin-slot` YubiKey-authenticated `hwca-admin`) |
